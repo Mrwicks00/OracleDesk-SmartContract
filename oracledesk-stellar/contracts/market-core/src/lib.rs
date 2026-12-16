@@ -3558,12 +3558,15 @@ impl MarketCore {
             new_other_reserve,
         )?;
         // `>`, not `>=`: a trade that moves exactly max_impact_bps passes.
-        if cfg.max_impact_bps > 0 && (post - pre).abs() > cfg.max_impact_bps as i128 {
+        // The comparisons live in `math` (`impact_trips` / `band_trips`,
+        // composed as `math::breaker_allows` for a `LedgerOpen` anchor) so
+        // the Python model and fpmm-diff check the same code (issue #341).
+        if math::impact_trips(pre, post, cfg.max_impact_bps) {
             return Err(Error::PriceImpactTooHigh);
         }
         if cfg.band_bps > 0 {
             let (anchor, source) = Self::band_anchor(env, id, m, pre, &cfg, true);
-            if (post - anchor as i128).abs() > cfg.band_bps as i128 {
+            if math::band_trips(post, anchor as i128, cfg.band_bps) {
                 return Err(Error::PriceBandExceeded);
             }
             // Under a TWAP anchor, the original per-ledger bound still
@@ -3571,7 +3574,7 @@ impl MarketCore {
             // check that catches what the slower-moving TWAP cannot yet.
             if matches!(source, AnchorSource::Twap) {
                 let ledger_ref = Self::band_ref(env, id, pre);
-                if (post - ledger_ref as i128).abs() > cfg.band_bps as i128 {
+                if math::band_trips(post, ledger_ref as i128, cfg.band_bps) {
                     return Err(Error::PriceBandExceeded);
                 }
             }

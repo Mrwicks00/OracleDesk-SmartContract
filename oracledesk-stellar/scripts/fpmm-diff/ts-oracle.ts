@@ -10,6 +10,7 @@
  */
 import { createInterface } from "node:readline";
 import {
+  breakerAllows,
   buyWithinLimit,
   calcBuy,
   calcSell,
@@ -114,6 +115,14 @@ function run(req: Req): { ok: Out } | { err: string } {
         return { ok: { value: settleUpper(String(a[0]) as Settlement, bi(a[1]), bi(a[2])).toString() } };
       case "merge_max":
         return { ok: { value: mergeMax(bi(a[0]), bi(a[1])).toString() } };
+      case "breaker_allows":
+        return {
+          ok: {
+            value: breakerAllows(bi(a[0]), bi(a[1]), bi(a[2]), bi(a[3]), bi(a[4]))
+              ? "true"
+              : "false",
+          },
+        };
       case "gross_for_shares":
         return { ok: { gross: grossForShares(bi(a[0]), bi(a[1]), bi(a[2]), bi(a[3])).toString() } };
       case "collateral_out_for_shares":

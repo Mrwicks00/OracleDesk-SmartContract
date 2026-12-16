@@ -178,6 +178,29 @@ def split_fee(fee: int, protocol_share_bps: int) -> tuple[int, int]:
     return protocol, fee - protocol
 
 
+def impact_trips(pre_bps: int, post_bps: int, max_impact_bps: int) -> bool:
+    """Mirror of math.rs::impact_trips: strict `>`, 0 disables."""
+    return max_impact_bps > 0 and abs(post_bps - pre_bps) > max_impact_bps
+
+
+def band_trips(post_bps: int, ref_bps: int, band_bps: int) -> bool:
+    """Mirror of math.rs::band_trips: strict `>`, 0 disables."""
+    return band_bps > 0 and abs(post_bps - ref_bps) > band_bps
+
+
+def breaker_allows(pre_bps: int, post_bps: int, ref_bps: int, max_impact_bps: int, band_bps: int) -> bool:
+    """Mirror of math.rs::breaker_allows, the pure form of
+    lib.rs::check_breakers for a `LedgerOpen` band anchor (issue #341).
+
+    `pre_bps`/`post_bps` are the YES price before/after the trade and
+    `ref_bps` is the ledger's band reference: the pre-trade price of the
+    ledger's first *successful* trade (a rejected trade rolls back with its
+    band write, so it never sets the reference). A move of exactly
+    `max_impact_bps` from `pre_bps`, or exactly `band_bps` from `ref_bps`,
+    passes; 0 disables each check."""
+    return not impact_trips(pre_bps, post_bps, max_impact_bps) and not band_trips(post_bps, ref_bps, band_bps)
+
+
 def settle_value(kind: str, yes: int, no: int) -> int:
     if kind == "yes":
         return yes
@@ -357,6 +380,7 @@ def _vector_parsers():
         "mul_div_ceil": lambda a: {"value": mul_div_ceil(int(a[0]), int(a[1]), int(a[2]))},
         "price_yes_bps": lambda a: {"value": price_yes_bps(int(a[0]), int(a[1]))},
         "price_after": lambda a: {"value": price_after(_truth(a[0]), int(a[1]), int(a[2]))},
+        "breaker_allows": lambda a: {"value": breaker_allows(*(int(x) for x in a[:5]))},
         "buy_within_limit": lambda a: {"value": buy_within_limit(int(a[0]), int(a[1]), int(a[2]))},
         "sell_within_limit": lambda a: {"value": sell_within_limit(int(a[0]), int(a[1]), int(a[2]))},
         "isqrt": lambda a: {"value": _model_isqrt(int(a[0]))},

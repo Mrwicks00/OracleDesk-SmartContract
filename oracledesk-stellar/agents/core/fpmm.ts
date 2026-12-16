@@ -338,6 +338,27 @@ export function priceAfterSell(takenIsYes: boolean, quote: SellQuote): bigint {
 }
 
 /**
+ * Mirror of math.rs::breaker_allows, the pure form of the contract's
+ * `check_breakers` for a `LedgerOpen` band anchor (issue #341): a trade
+ * from `preBps` to `postBps` passes unless it moves more than
+ * `maxImpactBps` from `preBps` or ends more than `bandBps` from the ledger's
+ * band reference `refBps`. Strict `>` (exactly the limit passes); 0
+ * disables each check.
+ */
+export function breakerAllows(
+  preBps: bigint,
+  postBps: bigint,
+  refBps: bigint,
+  maxImpactBps: bigint,
+  bandBps: bigint,
+): boolean {
+  const absDiff = (a: bigint, b: bigint): bigint => (a > b ? a - b : b - a);
+  if (maxImpactBps > 0n && absDiff(postBps, preBps) > maxImpactBps) return false;
+  if (bandBps > 0n && absDiff(postBps, refBps) > bandBps) return false;
+  return true;
+}
+
+/**
  * True when a buy's average execution price `collateralIn / sharesOut`
  * (fees included) is at most `limitBps` per share. Compared by
  * cross-multiplication so rounding cannot flip the decision; exact

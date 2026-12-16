@@ -1,3 +1,16 @@
+{"args":["0","10000","0","0","0"],"fn":"breaker_allows","ok":{"value":"true"}}
+{"args":["0","10000","0","0","1"],"fn":"breaker_allows","ok":{"value":"false"}}
+{"args":["0","10000","10000","1","0"],"fn":"breaker_allows","ok":{"value":"false"}}
+{"args":["100","119","100","19","0"],"fn":"breaker_allows","ok":{"value":"true"}}
+{"args":["100","120","100","19","0"],"fn":"breaker_allows","ok":{"value":"false"}}
+{"args":["5000","4799","5000","200","500"],"fn":"breaker_allows","ok":{"value":"false"}}
+{"args":["5000","4800","5000","200","500"],"fn":"breaker_allows","ok":{"value":"true"}}
+{"args":["5000","5000","4000","0","1000"],"fn":"breaker_allows","ok":{"value":"true"}}
+{"args":["5000","5000","4000","0","999"],"fn":"breaker_allows","ok":{"value":"false"}}
+{"args":["5000","5200","5000","200","500"],"fn":"breaker_allows","ok":{"value":"true"}}
+{"args":["5000","5201","5000","200","500"],"fn":"breaker_allows","ok":{"value":"false"}}
+{"args":["5300","5500","5000","200","500"],"fn":"breaker_allows","ok":{"value":"true"}}
+{"args":["5300","5501","5000","200","500"],"fn":"breaker_allows","ok":{"value":"false"}}
 {"args":["0","1","0"],"fn":"buy_within_limit","ok":{"value":"true"}}
 {"args":["1","1","0"],"fn":"buy_within_limit","ok":{"value":"false"}}
 {"args":["100","100","10000"],"fn":"buy_within_limit","ok":{"value":"true"}}
@@ -80,3 +93,10 @@
 {"args":["101","3300"],"fn":"split_fee","ok":{"lp":"67","protocol":"34"}}
 {"args":["101","5000"],"fn":"split_fee","ok":{"lp":"50","protocol":"51"}}
 {"args":["12345","10000"],"fn":"split_fee","ok":{"lp":"0","protocol":"12345"}}
+{"args":["-1","0"],"err":"InvalidInput","fn":"split_fee"}
+{"args":["1","10001"],"err":"InvalidInput","fn":"split_fee"}
+{"args":["1","9999"],"fn":"split_fee","ok":{"lp":"0","protocol":"1"}}
+{"args":["10001","1"],"fn":"split_fee","ok":{"lp":"9999","protocol":"2"}}
+{"args":["10001","9999"],"fn":"split_fee","ok":{"lp":"1","protocol":"10000"}}
+{"args":["12345","0"],"fn":"split_fee","ok":{"lp":"12345","protocol":"0"}}
+{"args":["9999","5000"],"fn":"split_fee","ok":{"lp":"4999","protocol":"5000"}}

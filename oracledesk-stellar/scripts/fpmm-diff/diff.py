@@ -84,6 +84,7 @@ PY_FUNCS: dict[str, Callable[[list[Any]], Any]] = {
     ),
     "settle_upper": lambda a: {"value": model.settle_upper(str(a[0]), int(a[1]), int(a[2]))},
     "merge_max": lambda a: {"value": model.merge_max(int(a[0]), int(a[1]))},
+    "breaker_allows": lambda a: {"value": model.breaker_allows(*(int(x) for x in a[:5]))},
     "isqrt": lambda a: {"value": model.isqrt(int(a[0]))},
     # Deprecated off-chain inverse: compared Python-vs-TS only (INVERSE_FNS).
     "gross_for_shares": lambda a: {
@@ -285,6 +286,11 @@ def expected_rust_error(fn: str, a: list[Any]) -> str | None:
             return None
         if fn == "isqrt":
             return "InvalidInput" if int(a[0]) < 0 else None
+        if fn == "breaker_allows":
+            # abs_diff on i128 cannot overflow and the call never errors.
+            for x in a[:3]:
+                _ck(int(x))
+            return None
         if fn in ("buy_within_limit", "sell_within_limit"):
             x, y, z = int(a[0]), int(a[1]), int(a[2])
             if x < 0 or y <= 0:
@@ -507,6 +513,7 @@ def gen_case(rng: random.Random, klass: str | None = None) -> tuple[str, list[An
         "merge_max",
         "inverse",
         "limit",
+        "breaker",
     ]
     klass = klass or rng.choice(kinds)
     if klass == "mul_div":
@@ -612,6 +619,20 @@ def gen_case(rng: random.Random, klass: str | None = None) -> tuple[str, list[An
         if sh is None:
             sh = log_uniform(rng, 0, 15) or 1
         return fn, [str(rs), str(ro), str(sh), str(fee)], klass
+    if klass == "breaker":
+        # Prices are bps; limits are u32 (only 0..=BPS is configurable, see
+        # set_default_breaker). Boundary-heavy: |post - pre| and |post - ref|
+        # land on, just under and just over each limit.
+        impact = rng.choice([0, 0, 1, 2, 100, 200, 500, 1000, BPS, rng.randint(0, BPS)])
+        band = rng.choice([0, 0, 1, impact, impact + 1, 500, 1000, 2000, BPS, rng.randint(0, BPS)])
+        pre = rng.randint(0, BPS)
+        ref = rng.choice([pre, rng.randint(0, BPS)])
+        lim = rng.choice([impact, band, rng.randint(0, BPS)])
+        post = pre + rng.choice([-1, 1]) * (lim + rng.choice([-1, 0, 0, 1, 1, rng.randint(-5, 5)]))
+        args = [str(pre), str(post), str(ref), str(impact), str(band)]
+        if rng.random() < 0.02:
+            args[rng.choice([0, 1, 2])] = str(rng.choice(HUGE))
+        return "breaker_allows", args, klass
     if klass == "limit":
         fn = rng.choice(["buy_within_limit", "sell_within_limit", "price_after"])
         if fn == "price_after":

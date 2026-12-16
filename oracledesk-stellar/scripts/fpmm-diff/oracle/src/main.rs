@@ -158,6 +158,10 @@ fn run(fn_name: &str, args: &[Value]) -> Result<Map<String, Value>, MathError> {
                 json!(math::settle_upper(kind, a(1)?, a(2)?)?.to_string()),
             );
         }
+        "breaker_allows" => {
+            let allows = math::breaker_allows(a(0)?, a(1)?, a(2)?, a(3)? as u32, a(4)? as u32);
+            out.insert("value".into(), json!(allows.to_string()));
+        }
         "merge_max" => {
             out.insert(
                 "value".into(),

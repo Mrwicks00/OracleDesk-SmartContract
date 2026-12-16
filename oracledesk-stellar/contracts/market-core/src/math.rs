@@ -359,6 +359,37 @@ pub fn sell_within_limit(
     Ok(mul(collateral_out, BPS)? >= mul(shares_in, limit_bps as i128)?)
 }
 
+/// True when a trade moving the YES price from `pre_bps` to `post_bps`
+/// exceeds the per-trade impact limit. Strict `>`: a move of exactly
+/// `max_impact_bps` passes. `0` disables the check. Used by
+/// `lib.rs::check_breakers`; `abs_diff` cannot overflow for any `i128`.
+pub fn impact_trips(pre_bps: i128, post_bps: i128, max_impact_bps: u32) -> bool {
+    max_impact_bps > 0 && post_bps.abs_diff(pre_bps) > max_impact_bps as u128
+}
+
+/// True when `post_bps` lies more than `band_bps` from the band reference
+/// `ref_bps`. Strict `>`, `0` disables the check. Used by
+/// `lib.rs::check_breakers` against the band anchor (and, under a TWAP
+/// anchor, also against the per-ledger reference).
+pub fn band_trips(post_bps: i128, ref_bps: i128, band_bps: u32) -> bool {
+    band_bps > 0 && post_bps.abs_diff(ref_bps) > band_bps as u128
+}
+
+/// Pure form of `lib.rs::check_breakers` for a `LedgerOpen` band anchor
+/// (issue #341): a trade from `pre_bps` to `post_bps`, with the ledger's
+/// band reference `ref_bps` (the pre-trade price of the ledger's first
+/// successful trade), passes iff neither breaker trips. Mirrored by
+/// `model/fpmm_model.py::breaker_allows` and `agents/core/fpmm.ts`.
+pub fn breaker_allows(
+    pre_bps: i128,
+    post_bps: i128,
+    ref_bps: i128,
+    max_impact_bps: u32,
+    band_bps: u32,
+) -> bool {
+    !impact_trips(pre_bps, post_bps, max_impact_bps) && !band_trips(post_bps, ref_bps, band_bps)
+}
+
 /// Splits a gross fee between the protocol and the LP.
 ///
 /// The protocol portion rounds **up** so `protocol + lp == fee` exactly (no
@@ -1088,6 +1119,24 @@ mod tests {
     }
 
     #[test]
+    fn breaker_boundaries_are_strict() {
+        // Exactly max_impact_bps / band_bps passes, one more bps trips.
+        assert!(breaker_allows(5_000, 5_200, 5_000, 200, 500));
+        assert!(!breaker_allows(5_000, 5_201, 5_000, 200, 500));
+        assert!(breaker_allows(5_000, 4_800, 5_000, 200, 500));
+        assert!(!breaker_allows(5_000, 4_799, 5_000, 200, 500));
+        // The band is measured from the ledger reference, not the pre-price.
+        assert!(breaker_allows(5_300, 5_500, 5_000, 200, 500));
+        assert!(!breaker_allows(5_300, 5_501, 5_000, 200, 500));
+        // Zero disables each check independently.
+        assert!(breaker_allows(0, 10_000, 0, 0, 0));
+        assert!(!breaker_allows(0, 10_000, 0, 0, 1));
+        assert!(!breaker_allows(0, 10_000, 10_000, 1, 0));
+        assert!(!impact_trips(i128::MIN, i128::MAX, 0));
+        assert!(impact_trips(i128::MIN, i128::MAX, u32::MAX));
+    }
+
+    #[test]
     fn price_after_maps_both_sides() {
         assert_eq!(price_after(true, 1_000, 1_000).unwrap(), 5_000);
         assert_eq!(price_after(false, 1_000, 1_000).unwrap(), 5_000);
@@ -1222,6 +1271,12 @@ mod vectors {
             "price_after" => {
                 let is_yes = a[0] == "true" || a[0] == "yes";
                 one(price_after(is_yes, num(a, 1), num(a, 2))?.to_string())
+            }
+            "breaker_allows" => {
+                one(
+                    breaker_allows(num(a, 0), num(a, 1), num(a, 2), fee(a, 3), fee(a, 4))
+                        .to_string(),
+                )
             }
             "buy_within_limit" => {
                 one(buy_within_limit(num(a, 0), num(a, 1), fee(a, 2))?.to_string())

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   BPS,
+  breakerAllows,
   buyWithinLimit,
   calcBuy,
   calcSell,
@@ -218,6 +219,9 @@ test("committed cross-language vectors match", () => {
         actual = { value: priceAfter(yes, a[1], a[2]).toString() };
         break;
       }
+      case "breaker_allows":
+        actual = { value: breakerAllows(a[0], a[1], a[2], a[3], a[4]) ? "true" : "false" };
+        break;
       case "buy_within_limit":
         actual = { value: buyWithinLimit(a[0], a[1], a[2]) ? "true" : "false" };
         break;
