@@ -375,8 +375,17 @@ export function sizeSell(
   if (currentPrice <= target || held <= 0n) return undefined;
   const [sold, other] = orient(pool, outcome);
   const quoteAt = (shares: bigint) => {
-    const collateral = collateralOutForShares(sold, other, shares, pool.feeBps);
-    const quote = calcSell(sold, other, collateral, pool.feeBps);
+    let collateral = collateralOutForShares(sold, other, shares, pool.feeBps);
+    let quote = calcSell(sold, other, collateral, pool.feeBps);
+    // The off-chain inverse ignores the contract's rounding and can ask for a
+    // stroop more than `shares` can produce (#342): walk the collateral down
+    // until the exact quote fits, so a full-position sale does not overshoot.
+    for (let step = 0; quote.sharesIn > shares && step < 64; step++) {
+      collateral -= 1n;
+      if (collateral <= 0n) throw new MathError("invalid input");
+      quote = calcSell(sold, other, collateral, pool.feeBps);
+    }
+    if (quote.sharesIn > shares) throw new MathError("invalid input");
     return {
       collateral,
       quote,
