@@ -654,11 +654,11 @@ impl Timelock {
             let matched = match constraint {
                 ArgConstraint::Any => true,
                 ArgConstraint::BoolEq(expected) => {
-                    bool::try_from_val(env, &value).ok().as_ref() == Some(expected)
+                    bool::try_from_val(env, &value).ok() == Some(expected)
                 }
                 ArgConstraint::U64Any => u64::try_from_val(env, &value).is_ok(),
                 ArgConstraint::U32Eq(expected) => {
-                    u32::try_from_val(env, &value).ok().as_ref() == Some(expected)
+                    u32::try_from_val(env, &value).ok() == Some(expected)
                 }
                 ArgConstraint::UnitVariant(expected) => {
                     Vec::<Val>::try_from_val(env, &value)
@@ -668,12 +668,12 @@ impl Timelock {
                                 return None;
                             }
                             let symbol = Symbol::try_from_val(env, &variant.get_unchecked(0)).ok()?;
-                            Some(symbol == *expected)
+                            Some(symbol == expected)
                         })
                         .unwrap_or(false)
                 }
                 ArgConstraint::AddressEq(expected) => {
-                    Address::try_from_val(env, &value).ok().as_ref() == Some(expected)
+                    Address::try_from_val(env, &value).ok() == Some(expected)
                 }
             };
             if !matched {

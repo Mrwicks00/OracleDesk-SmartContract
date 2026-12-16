@@ -1096,10 +1096,12 @@ dependencies = [
  "proptest",
  "reasoning-registry",
  "resolver",
+ "router",
  "serde",
  "serde_json",
  "soroban-sdk",
  "stellar-xdr",
+ "timelock",
  "treasury",
  "wasmparser",
 ]
@@ -1247,6 +1249,7 @@ dependencies = [
  "adversarial-mocks",
  "ed25519-dalek",
  "oracledesk-types",
+ "serde_json",
  "soroban-sdk",
 ]
 

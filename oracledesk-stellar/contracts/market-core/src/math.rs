@@ -621,6 +621,7 @@ pub fn finalize_sweep(
 mod tests {
     extern crate std;
     use super::*;
+    use std::string::ToString;
 
     fn isqrt_exact(n: u128) {
         let x = isqrt(n);
@@ -1196,8 +1197,8 @@ mod vectors {
                 let (protocol, lp) = split_fee(num(a, 0), fee(a, 1))?;
                 fields(&[("lp", lp.to_string()), ("protocol", protocol.to_string())])
             }
-            "settle_value" => one(settle_value(kind(&a[0]), num(a, 1), num(a, 2)).to_string()),
-            "settle_upper" => one(settle_upper(kind(&a[0]), num(a, 1), num(a, 2)).to_string()),
+            "settle_value" => one(settle_value(kind(&a[0]), num(a, 1), num(a, 2))?.to_string()),
+            "settle_upper" => one(settle_upper(kind(&a[0]), num(a, 1), num(a, 2))?.to_string()),
             "merge_max" => one(merge_max(num(a, 0), num(a, 1)).to_string()),
             "seed_reserves" => {
                 let s = seed_reserves(num(a, 0), fee(a, 1))?;

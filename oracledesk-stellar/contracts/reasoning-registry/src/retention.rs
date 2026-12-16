@@ -64,7 +64,8 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::NextBatchId
         | DataKey::ConsumerScoping
         | DataKey::ActionGrace
-        | DataKey::OtherActions => RetentionClass::Instance,
+        | DataKey::OtherActions
+        | DataKey::AvailabilityReporter(_) => RetentionClass::Instance,
 
         DataKey::Agent(_)
         | DataKey::AgentHead(_)
@@ -94,7 +95,9 @@ pub fn class_of(key: &DataKey) -> RetentionClass {
         | DataKey::FlagHistory(_, _)
         | DataKey::AgentTrace(_, _)
         | DataKey::MarketClose(_)
-        | DataKey::TraceLate(_) => RetentionClass::Audit,
+        | DataKey::TraceLate(_)
+        | DataKey::AvailabilityToggle(_)
+        | DataKey::AvailabilityFlag(_) => RetentionClass::Audit,
 
         DataKey::MarketTraceCount(_)
         | DataKey::MarketTrace(_, _)
