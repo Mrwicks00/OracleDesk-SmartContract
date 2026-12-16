@@ -178,7 +178,6 @@ export class Runtime {
     };
   }
 
-  private async submit<T>(fn: (lease?: import("../stellar/channels.js").ChannelLease) => Promise<T>, intent: string): Promise<T> {
   private async killLocally(reason: KillReason): Promise<void> {
     if (this.o.killSwitch) await this.o.killSwitch.trip(reason);
     else await this.kill(reason);
@@ -196,7 +195,7 @@ export class Runtime {
     );
   }
 
-  private async submit<T>(fn: () => Promise<T>, intent: string, fence?: Fence): Promise<T> {
+  private async submit<T>(fn: (lease?: import("../stellar/channels.js").ChannelLease) => Promise<T>, intent: string, fence?: Fence): Promise<T> {
     await this.assertAlive();
     return this.mutex.run(async () => {
       // Queued behind another submission when shutdown began: not yet sent, so drop it.

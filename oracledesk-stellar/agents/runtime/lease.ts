@@ -148,21 +148,6 @@ export class FileLease implements FencedLease {
       } finally {
         await fh.close();
       }
-
-      current(): Fence | undefined {
-        return this.record
-          ? { name: this.path, epoch: BigInt(this.record.epoch ?? "1") }
-          : undefined;
-      }
-
-      async assertHeld(f: Fence): Promise<void> {
-        const current = await this.read();
-        if (!this.record || current?.token !== this.record.token || BigInt(current.epoch ?? "1") !== f.epoch) {
-          throw new FenceLostError(f, current ? { name: f.name, epoch: BigInt(current.epoch ?? "1") } : undefined);
-        }
-      }
-
-      async noteInflight(_f: Fence, _hash: string | null): Promise<void> {}
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       const holder = await this.read();
@@ -206,6 +191,21 @@ export class FileLease implements FencedLease {
     if (current?.token === this.record.token) await unlink(this.path).catch(() => {});
     this.record = undefined;
   }
+
+  current(): Fence | undefined {
+    return this.record
+      ? { name: this.path, epoch: BigInt(this.record.epoch ?? "1") }
+      : undefined;
+  }
+
+  async assertHeld(f: Fence): Promise<void> {
+    const current = await this.read();
+    if (!this.record || current?.token !== this.record.token || BigInt(current.epoch ?? "1") !== f.epoch) {
+      throw new FenceLostError(f, current ? { name: f.name, epoch: BigInt(current.epoch ?? "1") } : undefined);
+    }
+  }
+
+  async noteInflight(_f: Fence, _hash: string | null): Promise<void> {}
 }
 
 /** No-op lease, for tests and embedding where the caller guarantees exclusivity. */
