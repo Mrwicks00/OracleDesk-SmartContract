@@ -33,7 +33,7 @@ import { FileStateStore, MemoryStateStore, type StateStore } from "./state.js";
 import type { AvailabilityDeps } from "./tasks/availability.js";
 import type { MakerDeps } from "./tasks/maker.js";
 import type { WatcherTaskDeps } from "./tasks/watcher.js";
-import { fixtureCandidates, type TraderCandidate, type TraderDeps, type TraderRiskCheck } from "./tasks/trader.js";
+import { fixtureCandidates, type TraderCandidate, type TraderDeps, type TraderExitDeps, type TraderRiskCheck } from "./tasks/trader.js";
 import { inventoryTask, type InventoryCandidate, type InventoryDeps } from "./tasks/inventory.js";
 
 /** Placeholder signal source until a real one is wired in (see docs/wave-issues).
@@ -211,6 +211,84 @@ export function chainCandidates(
   };
 }
 
+/**
+ * Every position the treasury holds on this deployment's market-core (#342):
+ * the treasury's `open_market_at` entries, read with their pool, fee and
+ * close time, including markets `tradableMarkets` drops for being near close.
+ * A market no fair-value source can estimate is evaluated against its own
+ * price (no edge either way), so the clock- and PnL-driven exit rules still
+ * apply to it.
+ */
+export function heldCandidates(
+  t: Tunables,
+  deployments: Deployments,
+  adapter: Pick<StellarAdapter, "openMarkets" | "treasuryPosition">,
+  sources: readonly MarketFairValueSource[] = [],
+  nowSecs: () => number = () => Math.floor(Date.now() / 1000),
+  onEstimateError?: (source: string, error: unknown) => void,
+): () => Promise<TraderCandidate[]> {
+  const reader = stateReader(t.rpcUrl, deployments);
+  return async () => {
+    const ids = await adapter.openMarkets();
+    if (ids.length === 0) return [];
+    const snapshot = await reader.readSnapshot(ids);
+    const out: TraderCandidate[] = [];
+    for (const id of ids) {
+      const m = snapshot.markets.get(id);
+      if (!m || m.status !== "open" || m.closed) continue;
+      const holdings = await adapter.treasuryPosition(id);
+      if (holdings.yes <= 0n && holdings.no <= 0n) continue;
+      const market = toMarketState(m);
+      const now = nowSecs();
+      const fair = await fairValueFor(
+        sources,
+        t.trading.fairValueBps,
+        { marketId: m.marketId, closeTime: m.closeTime },
+        BigInt(now),
+        onEstimateError,
+      );
+      out.push({
+        market,
+        ...(fair ?? {
+          fairValueBps: market.yesBps,
+          fairValue: { fairYesBps: market.yesBps, uncertaintyBps: t.trading.fairUncertaintyBps, source: "market_price", observedAt: now },
+        }),
+        creator: m.creator,
+        questionHash: m.questionHash,
+        ledger: snapshot.ledgers.max,
+        ledgerCloseTime: Number(snapshot.ledgerCloseTime),
+        holdings,
+        setsMinted: m.setsMinted,
+      });
+    }
+    return out;
+  };
+}
+
+/** The trader's exit settings (#342) from the validated config; undefined when off. */
+export function traderExitDeps(t: Tunables): TraderExitDeps | undefined {
+  const x = t.trading.exit;
+  if (!x.enabled) return undefined;
+  return {
+    params: {
+      takeProfitBps: BigInt(x.takeProfitBps),
+      stopLossBps: BigInt(x.stopLossBps),
+      reversalBps: BigInt(x.reversalBps),
+      preCloseSecs: BigInt(x.preCloseSecs),
+      preCloseKeepFraction: BigInt(x.preCloseKeepBps),
+      hysteresisBps: BigInt(x.hysteresisBps),
+      cooldownSecs: BigInt(x.cooldownSecs),
+      reversalBufferBps: BigInt(t.trading.sizingBufferBps),
+    },
+    sizing: {
+      impactMarginBps: BigInt(x.impactMarginBps),
+      slippageBps: BigInt(t.trading.slippageBps),
+      limitToleranceBps: BigInt(x.limitToleranceBps),
+      minExitStroops: x.minExitStroops,
+    },
+  };
+}
+
 export function traderRiskCheck(
   adapter: Pick<StellarAdapter, "riskCaps" | "getAgent" | "marketExposure">,
 ): TraderRiskCheck {
@@ -295,18 +373,18 @@ export function traderDeps(
   riskCheck?: TraderDeps["riskCheck"],
   store?: TraceStore,
 ): TraderDeps {
+  const sources = hasEstimatorReads(adapter) ? fairValueSources(t, adapter) : [];
+  const exit = traderExitDeps(t);
   return {
     adapter,
     traceStore: sharedTraceStore(t, store),
     candidates: deployments
-      ? chainCandidates(
-          t,
-          deployments,
-          adapter,
-          hasEstimatorReads(adapter) ? fairValueSources(t, adapter) : [],
-          nowSecs,
-        )
+      ? chainCandidates(t, deployments, adapter, sources, nowSecs)
       : () => fixtureCandidates(nowSecs()),
+    heldCandidates: exit && deployments && hasHeldReads(adapter)
+      ? heldCandidates(t, deployments, adapter, sources, nowSecs)
+      : undefined,
+    exit,
     treasury: deployments?.contracts.treasury,
     contracts: deployments ? { marketCore: deployments.contracts.market_core, treasury: deployments.contracts.treasury } : undefined,
     minEdgeBps: t.trading.minEdgeBps,
@@ -491,6 +569,13 @@ export function availabilityDeps(
     flagAfterProbes: intEnv(env, "AVAIL_FLAG_AFTER_PROBES", 3, 1),
     minToggleSecs: intEnv(env, "AVAIL_MIN_TOGGLE_SECS", 24 * 3600, 0),
   };
+}
+
+function hasHeldReads(
+  a: TraderDeps["adapter"],
+): a is TraderDeps["adapter"] & Pick<StellarAdapter, "openMarkets" | "treasuryPosition"> {
+  const x = a as Partial<StellarAdapter>;
+  return typeof x.openMarkets === "function" && typeof x.treasuryPosition === "function";
 }
 
 function hasEstimatorReads(

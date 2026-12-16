@@ -6,8 +6,25 @@
  * advisory lock, decide, store the trace, quote, then submit a bounded
  * `agent_buy_v2` (intent recorded first, "done" after) and publish the
  * trace through the pending-trace queue.
+ *
+ * With an exit policy configured (#342, `EXIT_ENABLED`), every held position
+ * is evaluated first, before any entry and in every mode that still allows
+ * reductions (`Normal`, `AgentsHalted`, `Unwinding`): a sell trace is stored
+ * and queued, then a bounded `agent_sell_v2` is submitted. A market exited
+ * this tick, or within the exit cool-down, is not bought into.
  */
 import { BPS } from "../../core/fpmm.js";
+import {
+  basisAfterBuy,
+  basisAfterSell,
+  evaluateExit,
+  heldFairBps,
+  sizeExit,
+  type ExitParams,
+  type ExitSizingParams,
+  type PositionBasis,
+  type PositionView,
+} from "../../core/exit.js";
 import { deltaBps, type Inventory } from "../../core/inventory.js";
 import { decideTrade, decideTradeSized, type FairValueResult, type MarketState } from "../../core/strategy.js";
 import type { CapsView, Holdings, SizingParams } from "../../core/sizing.js";
@@ -18,9 +35,8 @@ import {
   unavailableDueDiligence,
   type DueDiligenceVerdict,
 } from "../../core/due-diligence.js";
-import type { StellarAdapter } from "../../stellar/adapter.js";
+import type { StellarAdapter, TreasuryMode } from "../../stellar/adapter.js";
 import type { Task, TaskContext } from "../runtime.js";
-import { openingsAllowed } from "./mode.js";
 import { publishPendingTraces, recordPendingTrace } from "./traces.js";
 
 export interface TraderRiskInput {
@@ -54,13 +70,32 @@ export interface TraderCandidate {
   caps?: CapsView;
   setsMinted?: bigint;
   inventory?: Inventory;
+  /** Probability the market voids (bps); widens the exit policy's uncertainty. */
+  voidBps?: number;
+}
+
+/** Exit policy settings (#342); see core/exit.ts. */
+export interface TraderExitDeps {
+  params: ExitParams;
+  /** `deadlineSecs` comes from `TraderDeps.deadlineSecs`. */
+  sizing: Omit<ExitSizingParams, "deadlineSecs">;
+  /** TWAP window used to approximate the basis of a position held before the trader tracked it. */
+  basisTwapSecs?: number;
 }
 
 export interface TraderDeps {
   adapter: Pick<StellarAdapter, "mode" | "agent" | "quoteBuy" | "agentBuyV2" | "publishTrace" | "publishDecisionTrace" | "agentBuyTraced">
-    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>;
+    & Partial<Pick<StellarAdapter, "riskCaps" | "marketExposure" | "treasuryPosition" | "treasuryMode">>
+    & Partial<Pick<StellarAdapter, "agentSellV2" | "quoteSell" | "pricePolicy" | "readMarket">>;
   traceStore: TraceStore;
   candidates: () => Promise<TraderCandidate[]>;
+  /**
+   * Every held treasury position, near-close markets included (#342).
+   * Without it, exits are evaluated for the entry candidates that carry holdings.
+   */
+  heldCandidates?: () => Promise<TraderCandidate[]>;
+  /** The exit policy; exits are off when unset. */
+  exit?: TraderExitDeps;
   /** This deployment's treasury contract id (creator of our own markets). */
   treasury?: string;
   /** Contract ids recorded in v2 trade traces. */
@@ -85,6 +120,42 @@ export interface TraderDeps {
 
 export const TRADES = "trader.trades";
 export const EVALUATED = "trader.markets";
+/** Average-cost basis per held side, key `<market>:<Yes|No>` (#342). */
+export const POSITIONS = "trader.positions";
+/** Last exit and policy-rejection backoff per market (#342). */
+export const EXITS = "trader.exits";
+
+export interface StoredPosition extends PositionBasis {
+  /** Shares held when the pre-close window opened. */
+  preCloseBase?: bigint;
+}
+
+export interface ExitState {
+  /** Unix seconds of the last confirmed exit. */
+  lastExitAt?: number;
+  /** No exit is attempted before this (unix seconds) after a policy rejection. */
+  backoffUntil?: number;
+}
+
+/** Modes in which the treasury accepts `agent_sell_v2` (`AgentReduce`). */
+const REDUCE_MODES: ReadonlySet<TreasuryMode> = new Set(["Normal", "AgentsHalted", "Unwinding"]);
+
+/** Treasury price-policy rejections an exit backs off from instead of failing the task. */
+const POLICY_REJECTIONS: readonly [number, string][] = [
+  [24, "PriceOutOfBand"],
+  [25, "PriceImpactExceeded"],
+  [27, "SlippageExceeded"],
+  [39, "MarketCoreSlippageExceeded"],
+];
+
+/** The treasury price-policy error a failed sell carries, if any. */
+export function exitPolicyRejection(err: unknown): string | undefined {
+  const text = err instanceof Error ? `${err.message} ${String((err as { cause?: unknown }).cause ?? "")}` : String(err);
+  for (const [code, name] of POLICY_REJECTIONS) {
+    if (new RegExp(`Error\\(Contract, #${code}\\)|\\b${name}\\b`).test(text)) return name;
+  }
+  return undefined;
+}
 
 async function verifyTrade(deps: TraderDeps, marketId: bigint, nowSecs: () => number): Promise<DueDiligenceVerdict> {
   return deps.dueDiligence
@@ -100,13 +171,29 @@ export async function fixtureCandidates(nowSecs: number): Promise<TraderCandidat
 export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<void> {
   const live = deps.adapter.mode === "live";
   if (live) await publishPendingTraces(deps.adapter, ctx);
-  // The trader only opens exposure: skip the whole tick unless the treasury is Normal.
-  if (!(await openingsAllowed(deps.adapter, ctx, "TRADER"))) return;
-  const candidates = await deps.candidates();
+  // One mode read per tick. An adapter that cannot read it is treated as
+  // Normal; the contract's own gate stays the backstop.
+  const mode: TreasuryMode | undefined = deps.adapter.treasuryMode ? await deps.adapter.treasuryMode() : undefined;
+  let fetched: TraderCandidate[] | undefined;
+  const entryCandidates = async () => (fetched ??= await deps.candidates());
+  // Exits first: they reduce exposure, so they also run under a drawdown halt.
+  const exited = deps.exit && (mode === undefined || REDUCE_MODES.has(mode))
+    ? await traderExits(deps, ctx, live, entryCandidates)
+    : new Set<number>();
+  // Entries open exposure: skip them unless the treasury is Normal.
+  if (mode !== undefined && mode !== "Normal") {
+    ctx.log.info("TRADER_SKIP_MODE", { mode });
+    return;
+  }
+  const candidates = await entryCandidates();
   if (candidates.length === 0) ctx.log.info("TRADER_NO_MARKETS");
   for (const c of candidates) {
     if (ctx.signal.aborted) return;
     const { market, fairValueBps } = c;
+    if (exited.has(market.marketId) || exitCoolingDown(deps, ctx, market.marketId)) {
+      ctx.log.info("TRADER_SKIP_EXITED", { market: market.marketId });
+      continue;
+    }
     const directional = c.inventory && ((c.inventory.delta > 0n && fairValueBps > market.yesBps) ||
       (c.inventory.delta < 0n && fairValueBps < market.yesBps));
     if (c.inventory && directional && deps.inventoryMaxDeltaBps !== undefined &&
@@ -296,8 +383,214 @@ export async function traderTick(deps: TraderDeps, ctx: TaskContext): Promise<vo
       ctx.log.info("TRADER_BUY", { result });
       if (result.dryRun) return;
       ctx.state.set(TRADES, key, { status: "done", shares: result.value, traceId, at: ctx.now() });
+      const posKey = `${market.marketId}:${decision.outcome}`;
+      ctx.state.set<StoredPosition>(POSITIONS, posKey, {
+        ...ctx.state.get<StoredPosition>(POSITIONS, posKey),
+        ...basisAfterBuy(ctx.state.get<StoredPosition>(POSITIONS, posKey), result.value, collateralIn),
+      });
     });
   }
+}
+
+/** True while `marketId` is inside the exit cool-down (no re-entry right after an exit). */
+function exitCoolingDown(deps: TraderDeps, ctx: TaskContext, marketId: number): boolean {
+  if (!deps.exit) return false;
+  const last = ctx.state.get<ExitState>(EXITS, String(marketId))?.lastExitAt;
+  return last !== undefined && BigInt(deps.nowSecs() - last) < deps.exit.params.cooldownSecs;
+}
+
+/**
+ * Evaluates every held position and submits the exits it decides on.
+ * Returns the markets an exit was attempted in this tick.
+ */
+async function traderExits(
+  deps: TraderDeps,
+  ctx: TaskContext,
+  live: boolean,
+  entryCandidates: () => Promise<TraderCandidate[]>,
+): Promise<Set<number>> {
+  const exited = new Set<number>();
+  const a = deps.adapter;
+  if (!a.agentSellV2 || !a.pricePolicy) {
+    ctx.log.warn("TRADER_EXIT_UNAVAILABLE", { agentSellV2: Boolean(a.agentSellV2), pricePolicy: Boolean(a.pricePolicy) });
+    return exited;
+  }
+  const held = deps.heldCandidates
+    ? await deps.heldCandidates()
+    : (await entryCandidates()).filter((c) => c.holdings && (c.holdings.yes > 0n || c.holdings.no > 0n));
+  if (held.length === 0) return exited;
+  // The treasury's price policy, once per tick.
+  const p = await a.pricePolicy();
+  const policy = { minSellPriceBps: p.minSellPriceBps, maxImpactBps: p.maxImpactBps, maxSlippageBps: p.maxSlippageBps };
+  for (const c of held) {
+    for (const outcome of ["Yes", "No"] as const) {
+      if (ctx.signal.aborted) return exited;
+      const shares = outcome === "Yes" ? c.holdings?.yes : c.holdings?.no;
+      if (shares === undefined || shares <= 0n) continue;
+      await ctx.locks.withLock(c.market.marketId, () => exitPosition(deps, ctx, live, c, outcome, shares, policy, exited));
+    }
+  }
+  return exited;
+}
+
+async function exitPosition(
+  deps: TraderDeps,
+  ctx: TaskContext,
+  live: boolean,
+  c: TraderCandidate,
+  outcome: "Yes" | "No",
+  onChainShares: bigint,
+  policy: { minSellPriceBps: bigint; maxImpactBps: bigint; maxSlippageBps: bigint },
+  exited: Set<number>,
+): Promise<void> {
+  const x = deps.exit!;
+  const a = deps.adapter;
+  const m = c.market;
+  const id = m.marketId;
+  if (m.reserveYesStroops === undefined || m.reserveNoStroops === undefined || m.feeBps === undefined) {
+    ctx.log.info("TRADER_EXIT_SKIP", { market: id, outcome, reason: "no_pool" });
+    return;
+  }
+  const pool = { reserveYes: m.reserveYesStroops, reserveNo: m.reserveNoStroops, feeBps: BigInt(m.feeBps), setsMinted: c.setsMinted ?? 0n };
+  const now = BigInt(deps.nowSecs());
+  const posKey = `${id}:${outcome}`;
+  let basis = ctx.state.get<StoredPosition>(POSITIONS, posKey);
+  if (!basis) {
+    // Shares the trader never bought in its own market are the maker's seed
+    // inventory, which the inventory task manages.
+    if (deps.treasury !== undefined && c.creator === deps.treasury) {
+      ctx.log.info("TRADER_EXIT_SKIP", { market: id, outcome, reason: "own_market_inventory" });
+      return;
+    }
+    basis = await initialBasis(deps, id, outcome, onChainShares);
+    if (basis.collateralSpent > 0n) ctx.state.set<StoredPosition>(POSITIONS, posKey, basis);
+  }
+  const shares = basis.sharesBought < onChainShares ? basis.sharesBought : onChainShares;
+  if (shares <= 0n) return;
+  const costBasis = basis.sharesBought > 0n ? (basis.collateralSpent * shares) / basis.sharesBought : 0n;
+  const exitState = ctx.state.get<ExitState>(EXITS, String(id)) ?? {};
+  if (exitState.backoffUntil !== undefined && now < BigInt(exitState.backoffUntil)) {
+    ctx.log.info("TRADER_EXIT_BACKOFF", { market: id, outcome, until: exitState.backoffUntil });
+    return;
+  }
+  const closeTime = BigInt(m.closeTime);
+  let preCloseBase = basis.preCloseBase;
+  if (preCloseBase === undefined && x.params.preCloseSecs > 0n && closeTime - now <= x.params.preCloseSecs) {
+    preCloseBase = shares;
+    if (basis.collateralSpent > 0n) ctx.state.set<StoredPosition>(POSITIONS, posKey, { ...basis, preCloseBase });
+  }
+  const uncertaintyBps = c.uncertaintyBps !== undefined ? BigInt(c.uncertaintyBps) : (deps.uncertaintyBps ?? 0n);
+  const view: PositionView = {
+    outcome,
+    shares,
+    costBasis,
+    pool,
+    fairBps: BigInt(c.fairValueBps),
+    uncertaintyBps,
+    ...(c.voidBps !== undefined ? { voidBps: BigInt(c.voidBps) } : {}),
+    closeTime,
+    now,
+    ...(exitState.lastExitAt !== undefined ? { lastExitAt: BigInt(exitState.lastExitAt) } : {}),
+    ...(preCloseBase !== undefined ? { preCloseBaseShares: preCloseBase } : {}),
+  };
+  const decision = evaluateExit(view, x.params);
+  ctx.log.info("TRADER_EXIT_DECISION", { market: id, outcome, decision });
+  if (decision.kind === "hold") return;
+  const sizing = sizeExit(view, decision.sharesToSell, policy, { ...x.sizing, deadlineSecs: BigInt(deps.deadlineSecs) });
+  if (sizing.kind === "hold") {
+    // impact_limited and friends: retry next tick (a TWAP-style unwind).
+    ctx.log.info("TRADER_EXIT_HOLD", { market: id, outcome, reason: sizing.reason, decision });
+    return;
+  }
+  const s = sizing.sized;
+  const outcomeArg = { tag: outcome, values: undefined as void };
+  if (a.quoteSell) {
+    const quoted = await a.quoteSell({ market_id: BigInt(id), outcome: outcomeArg, collateral_out: s.collateralOut });
+    if (quoted > s.maxSharesIn) {
+      ctx.log.info("TRADER_EXIT_HOLD", { market: id, outcome, reason: "quote_moved", quoted, maxSharesIn: s.maxSharesIn });
+      return;
+    }
+  }
+  const fairHeld = heldFairBps(view.fairBps, outcome);
+  const built = buildTrace({
+    agent: "trader",
+    marketId: id,
+    action: "sell",
+    reasoning:
+      `exit (${decision.reason}): sell ~${s.sharesIn} ${outcome} shares for ${s.collateralOut} stroops; ` +
+      `price ${s.priceBeforeBps}->${s.priceAfterBps} bps vs fair ${fairHeld} ± ${uncertaintyBps} bps` +
+      (s.clamped ? "; clamped by the impact limit or the fair-value floor" : ""),
+    inputs: {
+      position: { ...view, approxBasis: basis.approx ?? false },
+      decision,
+      sizing: s,
+      policy,
+      ...(c.fairValue ? { fairValue: c.fairValue } : {}),
+    },
+  });
+  const { cid } = await deps.traceStore.put(built.hash, built.json);
+  ctx.log.info("TRADER_TRACE", { trace: built.hash, cid, action: "sell" });
+  const key = `sell:${id}:${built.hash}`;
+  if (live) {
+    ctx.state.set(TRADES, key, { status: "intent", at: ctx.now() });
+    recordPendingTrace(ctx, { marketId: BigInt(id), action: "sell", traceHash: built.hash, cid });
+    await publishPendingTraces(a, ctx);
+  }
+  exited.add(id);
+  let result;
+  try {
+    result = await ctx.submit(
+      () =>
+        a.agentSellV2!({
+          market_id: BigInt(id),
+          outcome: outcomeArg,
+          collateral_out: s.collateralOut,
+          max_shares_in: s.maxSharesIn,
+          limit_price_bps: Number(s.limitPriceBps),
+          deadline: s.deadline,
+        }),
+      key,
+    );
+  } catch (err) {
+    const rejection = exitPolicyRejection(err);
+    if (!rejection) throw err;
+    // A policy rejection is a hold with backoff, not a task failure.
+    ctx.state.set<ExitState>(EXITS, String(id), { ...exitState, backoffUntil: Number(now + x.params.cooldownSecs) });
+    if (live) ctx.state.set(TRADES, key, { status: "rejected", rejection, at: ctx.now() });
+    ctx.log.warn("TRADER_EXIT_REJECTED", { market: id, outcome, rejection, decision });
+    return;
+  }
+  ctx.log.info("TRADER_SELL", { market: id, outcome, reason: decision.reason, result });
+  if (result.dryRun) return;
+  ctx.state.set<StoredPosition>(POSITIONS, posKey, {
+    ...basisAfterSell(basis, result.value),
+    ...(preCloseBase !== undefined ? { preCloseBase } : {}),
+  });
+  ctx.state.set<ExitState>(EXITS, String(id), { lastExitAt: Number(now) });
+  ctx.state.set(TRADES, key, { status: "done", sharesIn: result.value, collateralOut: s.collateralOut, at: ctx.now() });
+}
+
+/**
+ * Basis for a position the trader holds but never recorded (e.g. bought
+ * before #342): the market-core TWAP as an approximate entry price, flagged
+ * `approx`. With no TWAP the basis is unknown (0): take-profit and stop-loss
+ * stay off for it, and nothing is persisted, so the next tick tries again.
+ */
+async function initialBasis(deps: TraderDeps, id: number, outcome: "Yes" | "No", shares: bigint): Promise<StoredPosition> {
+  const read = deps.adapter.readMarket;
+  if (read) {
+    try {
+      const r = await read.call(deps.adapter, BigInt(id), { useTwapSecs: deps.exit?.basisTwapSecs ?? 3_600 });
+      if (r.twapBps !== undefined) {
+        const twapYes = BigInt(r.twapBps);
+        const price = outcome === "Yes" ? twapYes : BPS - twapYes;
+        return { sharesBought: shares, collateralSpent: (shares * price) / BPS, approx: true };
+      }
+    } catch {
+      // Too little TWAP history: fall through to an unknown basis.
+    }
+  }
+  return { sharesBought: shares, collateralSpent: 0n, approx: true };
 }
 
 export function traderTask(deps: TraderDeps, opts: { intervalMs: number; jitterMs?: number }): Task {

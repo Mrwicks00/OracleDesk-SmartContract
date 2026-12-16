@@ -886,6 +886,43 @@ export class StellarAdapter {
   }
 
   /**
+   * The treasury's `PricePolicy` (read-only simulation; also runs in
+   * dry-run). The trader reads it once per tick to size exits (#342).
+   */
+  async pricePolicy(): Promise<{ maxBuyPriceBps: bigint; minSellPriceBps: bigint; maxImpactBps: bigint; maxSlippageBps: bigint }> {
+    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const p = (await client.get_price_policy()).result as {
+      max_buy_price_bps: number | bigint;
+      min_sell_price_bps: number | bigint;
+      max_impact_bps: number | bigint;
+      max_slippage_bps: number | bigint;
+    };
+    return {
+      maxBuyPriceBps: BigInt(p.max_buy_price_bps),
+      minSellPriceBps: BigInt(p.min_sell_price_bps),
+      maxImpactBps: BigInt(p.max_impact_bps),
+      maxSlippageBps: BigInt(p.max_slippage_bps),
+    };
+  }
+
+  /**
+   * Market ids the treasury has open on this deployment's market-core
+   * (`open_market_count` / `open_market_at`, read-only). Entries recorded
+   * against another core (a migrated market) are skipped.
+   */
+  async openMarkets(): Promise<bigint[]> {
+    const client = await this.client<any>("treasury", "@oracledesk/bindings-treasury");
+    const count = Number((await client.open_market_count()).result);
+    const core = this.opts.deployments.contracts.market_core;
+    const ids: bigint[] = [];
+    for (let i = 0; i < count; i++) {
+      const entry = (await client.open_market_at({ i })).result as { core: string; market_id: bigint | number } | undefined;
+      if (entry && String(entry.core) === core) ids.push(BigInt(entry.market_id));
+    }
+    return ids;
+  }
+
+  /**
    * Simulates market-core's `quote_sell` (read-only) and returns the shares
    * a sale of exactly `collateral_out` would consume.
    */
