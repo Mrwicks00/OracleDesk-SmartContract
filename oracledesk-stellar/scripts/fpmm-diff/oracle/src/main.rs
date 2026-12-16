@@ -155,11 +155,14 @@ fn run(fn_name: &str, args: &[Value]) -> Result<Map<String, Value>, MathError> {
             };
             out.insert(
                 "value".into(),
-                json!(math::settle_upper(kind, a(1)?, a(2)?).to_string()),
+                json!(math::settle_upper(kind, a(1)?, a(2)?)?.to_string()),
             );
         }
         "merge_max" => {
-            out.insert("value".into(), json!(math::merge_max(a(0)?, a(1)?).to_string()));
+            out.insert(
+                "value".into(),
+                json!(math::merge_max(a(0)?, a(1)?).to_string()),
+            );
         }
         "isqrt" => {
             let n = a(0)?;

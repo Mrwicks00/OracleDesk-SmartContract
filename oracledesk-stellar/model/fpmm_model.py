@@ -191,10 +191,11 @@ def settle_value(kind: str, yes: int, no: int) -> int:
 def merge_max(yes: int, no: int) -> int:
     """Largest amount of complete sets a holder can merge: the smaller of
     their YES and NO balances. Mirrors math.rs::merge_max; split/merge never
-    touch the pool, so this is a pure min over the holder's position."""
-    if yes < 0 or no < 0:
-        raise MathError("invalid input")
-    return min(yes, no)
+    touch the pool, so this is a pure min over the holder's position.
+
+    Like the Rust function, negative inputs are clipped to zero (the result
+    is always non-negative and safe to pass to `merge`); it never errors."""
+    return min(max(yes, 0), max(no, 0))
 
 
 def settle_upper(kind: str, yes: int, no: int) -> int:
@@ -591,12 +592,10 @@ def _check_merge_max_known_values():
     assert merge_max(10, 4) == 4
     assert merge_max(4, 10) == 4
     assert merge_max(MAX_SETS, MAX_SETS) == MAX_SETS
-    try:
-        merge_max(-1, 5)
-    except MathError:
-        pass
-    else:
-        raise AssertionError("merge_max accepted a negative balance")
+    # math.rs clips negative balances to zero instead of erroring.
+    assert merge_max(-1, 5) == 0
+    assert merge_max(5, -1) == 0
+    assert merge_max(-3, -7) == 0
 
 
 def _check_void_sum_of_floors(trials: int = 2_000, seed: int = 13):

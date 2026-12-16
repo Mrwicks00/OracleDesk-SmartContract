@@ -140,9 +140,14 @@ export function settleUpper(kind: Settlement, yes: bigint, no: bigint): bigint {
   return settleValue(kind, yes, no);
 }
 
+/**
+ * Mirror of math.rs::merge_max: `min(yes, no)` with negative inputs clipped
+ * to zero (the Rust function never errors).
+ */
 export function mergeMax(yes: bigint, no: bigint): bigint {
-  if (yes < 0n || no < 0n) throw new MathError("invalid input");
-  return yes < no ? yes : no;
+  const y = yes < 0n ? 0n : yes;
+  const n = no < 0n ? 0n : no;
+  return y < n ? y : n;
 }
 
 /**

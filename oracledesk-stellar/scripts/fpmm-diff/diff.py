@@ -281,7 +281,8 @@ def expected_rust_error(fn: str, a: list[Any]) -> str | None:
             _add(int(a[1]), int(a[2]))
             return None
         if fn == "merge_max":
-            return "InvalidInput" if int(a[0]) < 0 or int(a[1]) < 0 else None
+            # math.rs::merge_max clips negatives to zero and never errors.
+            return None
         if fn == "isqrt":
             return "InvalidInput" if int(a[0]) < 0 else None
         if fn in ("buy_within_limit", "sell_within_limit"):
@@ -446,7 +447,13 @@ class Harness:
             coll = int(p["ok"]["collateral_out"])
         if coll <= 0:
             return []
-        back = self.rust_results([("calc_sell", [args[0], args[1], str(coll), fee])])[0]
+        back_args = [args[0], args[1], str(coll), fee]
+        if expected_rust_error("calc_sell", back_args) == "Overflow":
+            # Pools near i128::MAX: Python's unbounded quote has no i128
+            # counterpart to cross-check against (the documented overflow
+            # divergence), so there is nothing to compare.
+            return []
+        back = self.rust_results([("calc_sell", back_args)])[0]
         msgs: list[str] = []
         if "ok" in back and int(back["ok"]["shares_in"]) > target + 1:
             msgs.append(

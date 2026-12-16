@@ -661,7 +661,13 @@ mod tests {
         // 1000/1000 pool, sell 212 shares, no fee. Expectations come from
         // the committed vector, not hand-typed literals.
         let q = vectors::expect_ok("calc_sell_shares", &["1000", "1000", "212", "0"]);
-        assert_eq!(calc_sell_shares(1000, 1000, 212, 0).unwrap().gross.to_string(), q["gross"]);
+        assert_eq!(
+            calc_sell_shares(1000, 1000, 212, 0)
+                .unwrap()
+                .gross
+                .to_string(),
+            q["gross"]
+        );
     }
 
     // Linear congruential generator for reproducible property tests.
@@ -1085,8 +1091,9 @@ mod tests {
     fn price_after_maps_both_sides() {
         assert_eq!(price_after(true, 1_000, 1_000).unwrap(), 5_000);
         assert_eq!(price_after(false, 1_000, 1_000).unwrap(), 5_000);
-        // NO buy pushing NO reserve to 910 with 1100 YES: YES price is
-        // 1100 / (1100 + 910), i.e. price_yes_bps(yes, no)
+        // NO trade leaving the NO reserve at 910 with 1100 YES: the YES
+        // price is r_no / (r_yes + r_no) = 910 / 2010, i.e.
+        // price_yes_bps(yes = 1100, no = 910) = 4527 bps
         assert_eq!(
             price_after(false, 910, 1_100).unwrap(),
             price_yes_bps(1_100, 910).unwrap()
@@ -1279,7 +1286,12 @@ mod vectors {
             .lines()
             .enumerate()
             .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(i, line)| (i + 1, serde_json::from_str(line).expect("valid vector JSON")))
+            .map(|(i, line)| {
+                (
+                    i + 1,
+                    serde_json::from_str(line).expect("valid vector JSON"),
+                )
+            })
             .collect()
     }
 
