@@ -282,3 +282,20 @@ test("invalid inputs are rejected", () => {
     reason: "no_position",
   });
 });
+
+test("a position the pool cannot mark still de-risks before close", () => {
+  // One share is below the curve's resolution on an even pool: no exit
+  // value, so the PnL rules are off, but the pre-close rule runs on the clock.
+  const even: PoolView = { ...pool, reserveYes: 5_000n * USDC, reserveNo: 5_000n * USDC };
+  assert.equal(exitValue(even, "Yes", 1n), undefined);
+  const dust = view({ pool: even, shares: 1n, costBasis: 1_000n, closeTime: 1_060n });
+  assert.deepEqual(evaluateExit(dust, { ...params, preCloseKeepFraction: 0n }), {
+    kind: "exit",
+    sharesToSell: 1n,
+    reason: "pre_close",
+  });
+  assert.deepEqual(evaluateExit({ ...dust, closeTime: 100_000n }, params), {
+    kind: "hold",
+    reason: "no_trigger",
+  });
+});

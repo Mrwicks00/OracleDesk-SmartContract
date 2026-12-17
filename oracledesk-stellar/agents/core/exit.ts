@@ -16,6 +16,8 @@
  *    stop-loss are then off, the belief-driven rules still run.
  *  - The mark-to-exit value is what selling all `shares` would return
  *    (`collateralOutForShares`, net of the sell fee), never the mid price.
+ *    A position the pool cannot absorb whole has no such mark; take-profit
+ *    and stop-loss are then off for it.
  *  - A void market settles at `(yes + no) / 2`; `voidBps` (the probability
  *    of that) is added to the estimate's uncertainty.
  */
@@ -193,8 +195,10 @@ export function evaluateExit(p: PositionView, x: ExitParams): ExitDecision {
   validate(p, x);
   if (p.shares === 0n) return { kind: "hold", reason: "no_position" };
   if (p.now >= p.closeTime) return { kind: "hold", reason: "market_closed" };
+  // Undefined when the pool cannot absorb the whole position (it would need
+  // more than the other reserve): the PnL rules then have no mark and stay
+  // off, while the belief- and clock-driven rules still run.
   const value = exitValue(p.pool, p.outcome, p.shares);
-  if (value === undefined) return { kind: "hold", reason: "unpriceable" };
 
   const price = heldPriceBps(p.pool, p.outcome);
   const fair = heldFairBps(p.fairBps, p.outcome);
@@ -202,7 +206,7 @@ export function evaluateExit(p: PositionView, x: ExitParams): ExitDecision {
   const cost = p.costBasis;
   const fired = new Map<ExitReason, bigint>();
 
-  if (cost > 0n) {
+  if (cost > 0n && value !== undefined) {
     const gainScaled = (value - cost) * BPS;
     // Average entry price per share, bps.
     const entryBps = (cost * BPS) / p.shares;
