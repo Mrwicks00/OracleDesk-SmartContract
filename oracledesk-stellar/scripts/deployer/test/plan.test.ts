@@ -24,7 +24,11 @@ const MANIFEST: DeploymentManifest = parseManifest({
     },
     resolver: {
       wasm: "target/wasm32v1-none/release/resolver.wasm",
-      args: { admin: "${identities.deployer}", market_core: "${contracts.market_core}" },
+      args: {
+        admin: "${identities.deployer}",
+        market_core: "${contracts.market_core}",
+        guardian: "${identities.deployer}",
+      },
     },
     treasury: {
       wasm: "target/wasm32v1-none/release/treasury.wasm",

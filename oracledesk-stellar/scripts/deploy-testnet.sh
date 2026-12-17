@@ -118,6 +118,11 @@ USE_TIMELOCK=${USE_TIMELOCK:-0}
 TIMELOCK_PROPOSER_KEY=${TIMELOCK_PROPOSER_KEY:-$DEPLOYER_KEY}
 TIMELOCK_CANCELLER_KEY=${TIMELOCK_CANCELLER_KEY:-$DEPLOYER_KEY}
 TIMELOCK_DELAY=${TIMELOCK_DELAY:-86400}
+# Resolver guardian (#344): the address allowed to cancel proposals, void
+# markets and settle guardian-escalated disputes. Separate from the admin so
+# it can stay fast while the admin sits behind the timelock. Defaults to the
+# admin, with a warning.
+GUARDIAN=${GUARDIAN:-}
 DEFAULT_FEE_BPS=${DEFAULT_FEE_BPS:-100}
 PROTOCOL_FEE_SHARE_BPS=${PROTOCOL_FEE_SHARE_BPS:-10000}
 
@@ -404,6 +409,16 @@ json_set_str ".salts.reasoning_registry" "$REGISTRY_SALT"
 # --- resolver ----------------------------------------------------------------
 if [ "$(json_get .contracts.resolver)" = "" ]; then
   log "deploying resolver at deterministic address $RESOLVER"
+  if [ -z "$GUARDIAN" ]; then
+    GUARDIAN="$ADMIN"
+    log "WARNING: ****************************************************************"
+    log "WARNING: GUARDIAN is not set; the resolver guardian defaults to the admin"
+    log "WARNING: ($GUARDIAN). The guardian must act inside dispute windows, so"
+    log "WARNING: a timelocked admin makes it too slow and a hot admin weakens"
+    log "WARNING: governance. Set GUARDIAN to a dedicated key or multisig, or"
+    log "WARNING: hand the role over later with propose_guardian/accept_guardian."
+    log "WARNING: ****************************************************************"
+  fi
   DEPLOYED=$(stellar contract deploy \
     --wasm "$WASM_DIR/resolver.wasm" \
     --salt "$RESOLVER_SALT" \
@@ -411,7 +426,8 @@ if [ "$(json_get .contracts.resolver)" = "" ]; then
     --network "$NETWORK" \
     -- \
     --admin "$ADMIN" \
-    --market_core "$MARKET_CORE")
+    --market_core "$MARKET_CORE" \
+    --guardian "$GUARDIAN")
   if [ "$DEPLOYED" != "$RESOLVER" ]; then
     echo "error: resolver landed at $DEPLOYED, expected $RESOLVER" >&2
     exit 1
