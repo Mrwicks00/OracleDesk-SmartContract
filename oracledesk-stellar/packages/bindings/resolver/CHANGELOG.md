@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.0
+
+- #344: the resolver guardian is a role of its own, separate from the admin.
+  **Breaking for deployers:** the constructor (`Client.deploy`) takes a third
+  argument, `guardian`. New admin entrypoints `propose_guardian(new_guardian:
+  GuardianRef)`, `cancel_guardian_transfer`, `set_veto_config(config:
+  Option<VetoConfig>)`; `accept_guardian(signers)` for the incoming guardian;
+  views `guardian`, `pending_guardian`, `market_guardian(market_id)`,
+  `veto_config`, `pending_guardian_act(market_id)`,
+  `guardian_options_v2(market_id)`.
+- #344: committee guardians act through `cancel_proposal_v2`,
+  `guardian_void_market_v2` and `settle_dispute_v2`, which add
+  `signers: Vec<Address>`; the existing signatures are unchanged and work for
+  an address guardian. On markets at or above the veto threshold guardian
+  acts are scheduled; `execute_guardian_act(market_id) -> bool` (anyone, after
+  the delay) and `veto_guardian_act(market_id, member)` (veto committee).
+- #344: new types `GuardianRef`, `PendingGuardian`, `VetoConfig`,
+  `PendingGuardianAct`, `GuardianActDetail`, `GuardianOption`;
+  `GuardianActionKind` gains `SettleDispute` (appended); new errors 50..=57;
+  new events `GuardianTransferProposed`, `GuardianChanged`,
+  `GuardianTransferCancelled`, `VetoConfigSet`, `GuardianActScheduled`,
+  `GuardianVetoCast`, `GuardianActVetoed`, `GuardianActExecuted`,
+  `GuardianActDropped`. `GuardianAction` is still emitted.
+
+Interface changes (from `interface-manifest check`):
+
+- fn __constructor: argument count changed
+- type GuardianActionKind: definition changed
+- error Error: definition changed
+
 ## 0.2.0
 
 - Regenerated from source; the committed bindings had drifted from the

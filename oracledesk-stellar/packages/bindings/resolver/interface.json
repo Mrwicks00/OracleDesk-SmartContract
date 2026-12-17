@@ -5,7 +5,7 @@
     "__constructor": {
       "kind": "function_v0",
       "spec": {
-        "doc": "",
+        "doc": "`guardian` (#344) holds the guardian role (`cancel_proposal`, `guardian_void_market`, `settle_dispute`), separate from `admin`. It may be the same address; it changes only through `propose_guardian` / `accept_guardian`.",
         "inputs": [
           {
             "doc": "",
@@ -15,6 +15,11 @@
           {
             "doc": "",
             "name": "market_core",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "name": "guardian",
             "type_": "address"
           }
         ],
@@ -28,6 +33,32 @@
         "doc": "",
         "inputs": [],
         "name": "accept_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "accept_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Completes a guardian handover. The proposed guardian authenticates: an address signs; a committee passes `signers` (current members, at least its threshold, each signing). `signers` is ignored for an address. Once this runs, the admin no longer acts as guardian for any market that did not snapshot it.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "accept_guardian",
         "outputs": [
           {
             "result": {
@@ -184,10 +215,26 @@
         ]
       }
     },
+    "cancel_guardian_transfer": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Withdraws a pending guardian handover (admin only).",
+        "inputs": [],
+        "name": "cancel_guardian_transfer",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "cancel_proposal": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Guardian action: withdraws an unfinalized signer proposal during the dispute window subject to a rate limit of MAX_CANCELS_PER_MARKET. Works the same for an `Invalid` proposal. Only the proposal is removed: attestations and per-outcome counts stay, so the next attestation that brings any outcome to threshold (for example a further `Yes` once `Yes` already has quorum) proposes again.",
+        "doc": "Guardian action: withdraws an unfinalized signer proposal during the dispute window subject to a rate limit of MAX_CANCELS_PER_MARKET. Works the same for an `Invalid` proposal. Only the proposal is removed: attestations and per-outcome counts stay, so the next attestation that brings any outcome to threshold (for example a further `Yes` once `Yes` already has quorum) proposes again. #344: authenticated as the market's guardian (`market_guardian`), which must be an address here; a committee guardian uses `cancel_proposal_v2`. On a market at or above the veto threshold the cancel is scheduled instead (`GuardianActScheduled`).",
         "inputs": [
           {
             "doc": "",
@@ -205,6 +252,46 @@
           }
         ],
         "name": "cancel_proposal",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "cancel_proposal_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: [`Self::cancel_proposal`] for any guardian; `signers` carries a committee guardian's members (ignored for an address guardian).",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "cancel_proposal_v2",
         "outputs": [
           {
             "result": {
@@ -548,6 +635,28 @@
         ]
       }
     },
+    "execute_guardian_act": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Permissionless once `eta` has passed: re-checks the act's precondition (the feed may have recovered, the proposal may have changed, the market may be final) and performs it. Returns `true` if the act ran and `false` if its precondition no longer held, in which case the act is removed without effect (`GuardianActDropped`). Either way the act no longer freezes the market.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "execute_guardian_act",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "bool"
+            }
+          }
+        ]
+      }
+    },
     "execute_rotation": {
       "kind": "function_v0",
       "spec": {
@@ -573,7 +682,7 @@
     "expire_dispute": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Permissionless fallback when the escalation authority never rules: `escalation_timeout` after the dispute opened, the bond is refunded and the market is voided, so neither side wins by default.",
+        "doc": "Permissionless fallback when the escalation authority never rules: `escalation_timeout` after the dispute opened, the bond is refunded and the market is voided, so neither side wins by default. #344: refused (`GuardianActPending`) while a guardian ruling or void is scheduled, so a ruling decided in time is not pre-empted by its own delay. The freeze lasts at most `MAX_GUARDIAN_DELAY` before anyone can execute or drop the act.",
         "inputs": [
           {
             "doc": "",
@@ -617,7 +726,7 @@
     "finalize_signers": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Settles the pending proposal once its dispute window has elapsed: `Yes`/`No` resolve the market, `Invalid` voids it (and emits `CommitteeVoided`). market-core's `void_market` has no `close_time` guard, but every attestation path requires `now >= close_time` before any write, so no proposal (and no void) can exist before close.",
+        "doc": "Settles the pending proposal once its dispute window has elapsed: `Yes`/`No` resolve the market, `Invalid` voids it (and emits `CommitteeVoided`). market-core's `void_market` has no `close_time` guard, but every attestation path requires `now >= close_time` before any write, so no proposal (and no void) can exist before close. #344: a scheduled guardian act freezes finalization like an open dispute (`DisputeWindowOpen`) until it is executed, dropped or vetoed.",
         "inputs": [
           {
             "doc": "",
@@ -729,10 +838,30 @@
         ]
       }
     },
+    "guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The global guardian new reveals snapshot. On a resolver upgraded from before #344 (no `Guardian` entry yet) this is the admin as an address.",
+        "inputs": [],
+        "name": "guardian",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "GuardianRef"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "guardian_options": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Returns the guardian reason codes valid for `market_id` right now.",
+        "doc": "Returns the guardian reason codes valid for `market_id` right now. Empty while a guardian act is scheduled on the market (any new act fails with `GuardianActPending`). See `guardian_options_v2` for whether each reason would act immediately or be scheduled.",
         "inputs": [
           {
             "doc": "",
@@ -754,10 +883,35 @@
         ]
       }
     },
+    "guardian_options_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: [`Self::guardian_options`] with, for each reason, whether using it is `delayed` (the market is at or above the veto threshold, so the act would be scheduled) or immediate.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "guardian_options_v2",
+        "outputs": [
+          {
+            "vec": {
+              "element_type": {
+                "udt": {
+                  "name": "GuardianOption"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "guardian_void_market": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Guardian action: voids a market subject to verified on-chain reason codes and grace periods.",
+        "doc": "Guardian action: voids a market subject to verified on-chain reason codes and grace periods. #344: authenticated as the market's guardian (address only; see `guardian_void_market_v2`). On a market at or above the veto threshold the void is scheduled; the open dispute bond is refunded only when the void executes.",
         "inputs": [
           {
             "doc": "",
@@ -775,6 +929,46 @@
           }
         ],
         "name": "guardian_void_market",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "guardian_void_market_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: [`Self::guardian_void_market`] for any guardian.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "guardian_void_market_v2",
         "outputs": [
           {
             "result": {
@@ -824,6 +1018,32 @@
         ]
       }
     },
+    "market_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The guardian that may act on `market_id`: the guardian snapshotted at reveal, else (unrevealed markets, and markets revealed before #344) the global guardian, else the admin.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "market_guardian",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": {
+                "udt": {
+                  "name": "GuardianRef"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "open_fallback": {
       "kind": "function_v0",
       "spec": {
@@ -858,6 +1078,50 @@
               "value_type": {
                 "udt": {
                   "name": "PendingAdmin"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The pending guardian handover, including its expiry, if one exists.",
+        "inputs": [],
+        "name": "pending_guardian",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingGuardian"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "pending_guardian_act": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "The guardian act scheduled on `market_id`, if any.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          }
+        ],
+        "name": "pending_guardian_act",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "PendingGuardianAct"
                 }
               }
             }
@@ -932,6 +1196,32 @@
           }
         ],
         "name": "propose_admin",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "propose_guardian": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Starts a two-step guardian handover. Admin only; the new guardian must accept itself (`accept_guardian`) within `ADMIN_PROPOSAL_TTL_SECS`. A committee guardian must exist in this resolver's registry.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "new_guardian",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          }
+        ],
+        "name": "propose_guardian",
         "outputs": [
           {
             "result": {
@@ -1562,10 +1852,40 @@
         ]
       }
     },
+    "set_veto_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "Sets (`Some`) or clears (`None`) the veto configuration. Admin only and meant to run through the timelock (ADR 0008). It applies to acts scheduled afterwards: a pending act keeps its `eta`, veto committee and epoch, so no change can speed up or un-veto an act in flight.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "config",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "VetoConfig"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "name": "set_veto_config",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
     "settle_dispute": {
       "kind": "function_v0",
       "spec": {
-        "doc": "Guardian escalation: the admin rules on an open dispute.",
+        "doc": "Guardian escalation: the market's guardian (#344: not the admin, see `market_guardian`) rules on an open dispute. A committee guardian uses `settle_dispute_v2`. On a market at or above the veto threshold the ruling is scheduled and applied by `execute_guardian_act`.",
         "inputs": [
           {
             "doc": "",
@@ -1583,6 +1903,46 @@
           }
         ],
         "name": "settle_dispute",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
+    },
+    "settle_dispute_v2": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "#344: [`Self::settle_dispute`] for any guardian.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "verdict",
+            "type_": {
+              "udt": {
+                "name": "Verdict"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "signers",
+            "type_": {
+              "vec": {
+                "element_type": "address"
+              }
+            }
+          }
+        ],
+        "name": "settle_dispute_v2",
         "outputs": [
           {
             "result": {
@@ -1946,6 +2306,52 @@
           }
         ]
       }
+    },
+    "veto_config": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "",
+        "inputs": [],
+        "name": "veto_config",
+        "outputs": [
+          {
+            "option": {
+              "value_type": {
+                "udt": {
+                  "name": "VetoConfig"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "veto_guardian_act": {
+      "kind": "function_v0",
+      "spec": {
+        "doc": "A member of the pending act's veto committee (as of the epoch pinned at scheduling) votes against it. At the committee's threshold the act is deleted (`GuardianActVetoed`). Allowed until the act is executed.",
+        "inputs": [
+          {
+            "doc": "",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "member",
+            "type_": "address"
+          }
+        ],
+        "name": "veto_guardian_act",
+        "outputs": [
+          {
+            "result": {
+              "error_type": "error",
+              "ok_type": "void"
+            }
+          }
+        ]
+      }
     }
   },
   "types": {
@@ -2272,6 +2678,42 @@
         "name": "FallbackAuthority"
       }
     },
+    "GuardianActDetail": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Reason",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "GuardianReason"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Verdict",
+              "type_": [
+                {
+                  "udt": {
+                    "name": "Verdict"
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "doc": "#344: the argument a scheduled act carries: the `GuardianReason` of a void or cancel, or the `Verdict` of a dispute settlement.",
+        "lib": "",
+        "name": "GuardianActDetail"
+      }
+    },
     "GuardianActionKind": {
       "kind": "udt_union_v0",
       "spec": {
@@ -2284,6 +2726,12 @@
           },
           {
             "void_v0": {
+              "doc": "#344: a guardian ruling on a `SignersDisputable` dispute (`settle_dispute`). Appended last: unit variants encode by name, so the two earlier kinds keep their encoding. Never carried by [`GuardianAction`], which `settle_dispute` has never emitted.",
+              "name": "SettleDispute"
+            }
+          },
+          {
+            "void_v0": {
               "doc": "",
               "name": "Void"
             }
@@ -2292,6 +2740,30 @@
         "doc": "Guardian action type emitted for audit trails.",
         "lib": "",
         "name": "GuardianActionKind"
+      }
+    },
+    "GuardianOption": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: one entry of [`Resolver::guardian_options_v2`]: a reason the guardian may use now and whether using it is scheduled (`delayed`) rather than immediate.",
+        "fields": [
+          {
+            "doc": "",
+            "name": "delayed",
+            "type_": "bool"
+          },
+          {
+            "doc": "",
+            "name": "reason",
+            "type_": {
+              "udt": {
+                "name": "GuardianReason"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "GuardianOption"
       }
     },
     "GuardianReason": {
@@ -2326,6 +2798,34 @@
         "doc": "Reason code constraining guardian interventions.",
         "lib": "",
         "name": "GuardianReason"
+      }
+    },
+    "GuardianRef": {
+      "kind": "udt_union_v0",
+      "spec": {
+        "cases": [
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Address",
+              "type_": [
+                "address"
+              ]
+            }
+          },
+          {
+            "tuple_v0": {
+              "doc": "",
+              "name": "Committee",
+              "type_": [
+                "u64"
+              ]
+            }
+          }
+        ],
+        "doc": "#344: who holds the resolver's guardian role. `Address` authenticates with that address's `require_auth`; `Committee` names a committee of this resolver's registry (`create_committee`), and an act needs an explicit `signers` list of current members meeting its threshold, each signing.",
+        "lib": "",
+        "name": "GuardianRef"
       }
     },
     "HybridConfig": {
@@ -2462,6 +2962,97 @@
         ],
         "lib": "",
         "name": "PendingAdmin"
+      }
+    },
+    "PendingGuardian": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: a proposed guardian handover, accepted by the new guardian itself. Expires `ADMIN_PROPOSAL_TTL_SECS` after the proposal, like [`PendingAdmin`].",
+        "fields": [
+          {
+            "doc": "",
+            "name": "expires_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "guardian",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          }
+        ],
+        "lib": "",
+        "name": "PendingGuardian"
+      }
+    },
+    "PendingGuardianAct": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: a guardian act scheduled on a large market. `proposed_at` binds a `CancelProposal` or `DisputeUpheld` void to the proposal it was decided against (a different proposal at execution drops the act). The veto committee and its epoch are pinned at scheduling, so a later rotation or `set_veto_config` cannot change who may veto this act.",
+        "fields": [
+          {
+            "doc": "The reason (void, cancel) or verdict (settle) the act was decided with.",
+            "name": "detail",
+            "type_": {
+              "udt": {
+                "name": "GuardianActDetail"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "eta",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActionKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "proposed_at",
+            "type_": {
+              "option": {
+                "value_type": "u64"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "name": "scheduled_at",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "sets_minted",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "name": "veto_committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "veto_epoch",
+            "type_": "u32"
+          },
+          {
+            "doc": "",
+            "name": "vetoes",
+            "type_": "u32"
+          }
+        ],
+        "lib": "",
+        "name": "PendingGuardianAct"
       }
     },
     "PriceConfig": {
@@ -3228,6 +3819,31 @@
         "name": "Verdict"
       }
     },
+    "VetoConfig": {
+      "kind": "udt_struct_v0",
+      "spec": {
+        "doc": "#344: guardian acts on markets with `sets_minted >= threshold_sets` wait `delay_secs` and can be vetoed by the threshold of committee `committee_id`. `delay_secs` is bounded by [`MAX_GUARDIAN_DELAY`].",
+        "fields": [
+          {
+            "doc": "",
+            "name": "committee_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "delay_secs",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "name": "threshold_sets",
+            "type_": "i128"
+          }
+        ],
+        "lib": "",
+        "name": "VetoConfig"
+      }
+    },
     "WeightedKey": {
       "kind": "udt_struct_v0",
       "spec": {
@@ -3397,9 +4013,29 @@
             "value": 37
           },
           {
+            "doc": "#344: the scheduled act's `eta` has not been reached.",
+            "name": "GuardianActNotReady",
+            "value": 56
+          },
+          {
+            "doc": "#344: a guardian act is already scheduled for this market.",
+            "name": "GuardianActPending",
+            "value": 54
+          },
+          {
             "doc": "",
             "name": "GuardianNotAllowed",
             "value": 39
+          },
+          {
+            "doc": "#344: the guardian is a committee, so the act needs the `_v2` entrypoint with an explicit `signers` list.",
+            "name": "GuardianSignersRequired",
+            "value": 52
+          },
+          {
+            "doc": "#344: the `signers` list has fewer members than the committee threshold.",
+            "name": "GuardianThresholdNotMet",
+            "value": 53
           },
           {
             "doc": "#149: bounty amounts must be positive.",
@@ -3415,6 +4051,11 @@
             "doc": "",
             "name": "InvalidPrice",
             "value": 10
+          },
+          {
+            "doc": "#344: `VetoConfig` out of bounds (delay 0 or above `MAX_GUARDIAN_DELAY`, negative threshold).",
+            "name": "InvalidVetoConfig",
+            "value": 57
           },
           {
             "doc": "",
@@ -3502,9 +4143,19 @@
             "value": 25
           },
           {
+            "doc": "#344: no guardian act is scheduled for this market.",
+            "name": "NoGuardianAct",
+            "value": 55
+          },
+          {
             "doc": "`accept_admin`/`cancel_admin_transfer` called with nothing proposed.",
             "name": "NoPendingAdmin",
             "value": 42
+          },
+          {
+            "doc": "#344: `accept_guardian`/`cancel_guardian_transfer` with nothing proposed.",
+            "name": "NoPendingGuardian",
+            "value": 50
           },
           {
             "doc": "",
@@ -3525,6 +4176,11 @@
             "doc": "A proposed admin handover was not accepted within its `expires_at`.",
             "name": "PendingAdminExpired",
             "value": 43
+          },
+          {
+            "doc": "#344: a proposed guardian handover was not accepted in time.",
+            "name": "PendingGuardianExpired",
+            "value": 51
           },
           {
             "doc": "",
@@ -4078,6 +4734,232 @@
         ]
       }
     },
+    "GuardianActDropped": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a scheduled act whose precondition no longer held at execution (the feed recovered, the proposal changed, the market finalized) was removed without effect.",
+        "lib": "",
+        "name": "GuardianActDropped",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActionKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "GuardianReason"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_dropped"
+        ]
+      }
+    },
+    "GuardianActExecuted": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a scheduled guardian act was performed by `execute_guardian_act`. Void and cancel acts also emit the legacy [`GuardianAction`].",
+        "lib": "",
+        "name": "GuardianActExecuted",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActionKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "GuardianReason"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "verdict",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "Verdict"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "sets_minted",
+            "type_": "i128"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_executed"
+        ]
+      }
+    },
+    "GuardianActScheduled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a guardian act on a large market was scheduled instead of executed.",
+        "lib": "",
+        "name": "GuardianActScheduled",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActionKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "reason",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "GuardianReason"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "verdict",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "Verdict"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "eta",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "sets_minted",
+            "type_": "i128"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_scheduled"
+        ]
+      }
+    },
+    "GuardianActVetoed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: the veto committee reached its threshold; the pending act is gone.",
+        "lib": "",
+        "name": "GuardianActVetoed",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "kind",
+            "type_": {
+              "udt": {
+                "name": "GuardianActionKind"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "vetoes",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_act_vetoed"
+        ]
+      }
+    },
     "GuardianAction": {
       "kind": "event_v0",
       "spec": {
@@ -4121,6 +5003,115 @@
         ],
         "prefix_topics": [
           "guardian_action"
+        ]
+      }
+    },
+    "GuardianChanged": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: the guardian role changed (`accept_guardian`).",
+        "lib": "",
+        "name": "GuardianChanged",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "old",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "guardian_changed"
+        ]
+      }
+    },
+    "GuardianTransferCancelled": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a pending guardian handover was withdrawn by the admin.",
+        "lib": "",
+        "name": "GuardianTransferCancelled",
+        "params": [],
+        "prefix_topics": [
+          "guardian_transfer_cancelled"
+        ]
+      }
+    },
+    "GuardianTransferProposed": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: a guardian handover was proposed by the admin.",
+        "lib": "",
+        "name": "GuardianTransferProposed",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "new_guardian",
+            "type_": {
+              "udt": {
+                "name": "GuardianRef"
+              }
+            }
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "expires_at",
+            "type_": "u64"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_transfer_proposed"
+        ]
+      }
+    },
+    "GuardianVetoCast": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: one veto committee member voted against a pending act.",
+        "lib": "",
+        "name": "GuardianVetoCast",
+        "params": [
+          {
+            "doc": "",
+            "location": "topic_list",
+            "name": "market_id",
+            "type_": "u64"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "member",
+            "type_": "address"
+          },
+          {
+            "doc": "",
+            "location": "data",
+            "name": "vetoes",
+            "type_": "u32"
+          }
+        ],
+        "prefix_topics": [
+          "guardian_veto_cast"
         ]
       }
     },
@@ -4667,6 +5658,34 @@
         ],
         "prefix_topics": [
           "twap_samples_snapshotted"
+        ]
+      }
+    },
+    "VetoConfigSet": {
+      "kind": "event_v0",
+      "spec": {
+        "data_format": "map",
+        "doc": "#344: the admin set or cleared the veto configuration.",
+        "lib": "",
+        "name": "VetoConfigSet",
+        "params": [
+          {
+            "doc": "",
+            "location": "data",
+            "name": "config",
+            "type_": {
+              "option": {
+                "value_type": {
+                  "udt": {
+                    "name": "VetoConfig"
+                  }
+                }
+              }
+            }
+          }
+        ],
+        "prefix_topics": [
+          "veto_config_set"
         ]
       }
     }
