@@ -1,6 +1,11 @@
 /**
  * SharedStore: distributed KV + lock primitive for multi-instance x402.
  * MemoryStore for single-instance, RedisStore for multi-instance deployment.
+ *
+ * Lease keys (#343): `acquire(key)` holds `lock:{key}` (value = random token,
+ * PX = ttl) and increments `fence:{key}`. Payment leases use `key = pay:{id}`;
+ * the Redis payment ledger reads `lock:pay:{id}` to tell live rows from
+ * abandoned ones and gives `fence:pay:{id}` the same lifetime as the row.
  */
 import { randomUUID } from "node:crypto";
 
@@ -31,9 +36,16 @@ export class MemoryStore implements SharedStore {
   private readonly kv = new Map<string, MemEntry>();
   private readonly fences = new Map<string, number>();
   private clock: () => number;
+  /**
+   * Fences start at `fenceBase + 1`. The default seeds it from the wall clock
+   * (microseconds), so a single-instance SQLite deployment that restarts keeps
+   * issuing fences above those it persisted before the restart.
+   */
+  private readonly fenceBase: number;
 
-  constructor(clock?: () => number) {
+  constructor(clock?: () => number, opts: { fenceBase?: number } = {}) {
     this.clock = clock ?? (() => Date.now());
+    this.fenceBase = opts.fenceBase ?? Date.now() * 1000;
   }
 
   private live(entry: MemEntry | undefined): string | undefined {
@@ -74,7 +86,7 @@ export class MemoryStore implements SharedStore {
     const token = randomUUID();
     const ok = await this.set(lockKey, token, { ttlMs, nx: true });
     if (!ok) return undefined;
-    const fence = (this.fences.get(key) ?? 0) + 1;
+    const fence = (this.fences.get(key) ?? this.fenceBase) + 1;
     this.fences.set(key, fence);
     return { key, token, fence, expiresAt: this.clock() + ttlMs };
   }
@@ -101,11 +113,13 @@ export class MemoryStore implements SharedStore {
   }
 }
 
-interface RedisLike {
+/** The subset of an ioredis client the x402 store and ledger use. */
+export interface RedisLike {
   connect(): Promise<void>;
   get(key: string): Promise<string | null>;
   set(key: string, value: string, ...args: (string | number)[]): Promise<"OK" | number | null>;
-  eval(script: string, numKeys: number, ...args: string[]): Promise<number | null>;
+  eval(script: string, numKeys: number, ...args: (string | number)[]): Promise<unknown>;
+  call(command: string, ...args: (string | number)[]): Promise<unknown>;
   quit(): Promise<unknown>;
 }
 
@@ -128,13 +142,24 @@ export class StoreUnavailableError extends Error {
 export class RedisStore implements SharedStore {
   private constructor(private readonly redis: RedisLike) {}
 
+  /** The connection, shared with `RedisPaymentLedger`. */
+  get client(): RedisLike {
+    return this.redis;
+  }
+
   static async create(redisUrl: string): Promise<RedisStore> {
+    // A variable specifier keeps ioredis (an optional dependency) out of the
+    // static import graph: it is loaded only when X402_STORE=redis.
     const moduleName = "ioredis";
     let Redis: RedisModule["default"];
     try {
       ({ default: Redis } = await import(moduleName) as RedisModule);
     } catch (error) {
-      throw new StoreUnavailableError("X402_STORE=redis requires ioredis", { cause: error });
+      throw new StoreUnavailableError(
+        "X402_STORE=redis requires the optional dependency ioredis, which is not installed " +
+          "(install it with `npm install ioredis`, or do not omit optional dependencies)",
+        { cause: error },
+      );
     }
     const redis = new Redis(redisUrl, {
       maxRetriesPerRequest: 1,
@@ -188,7 +213,7 @@ export class RedisStore implements SharedStore {
       end
       return v
     `;
-    const result = await this.redis.eval(lua, 1, key, String(by), String(ttlMs));
+    const result = (await this.redis.eval(lua, 1, key, String(by), String(ttlMs))) as number | null;
     if (result === null) throw new Error("Redis increment returned no result");
     return result;
   }
@@ -203,7 +228,9 @@ export class RedisStore implements SharedStore {
       local fence = redis.call('INCR', KEYS[2])
       return fence
     `;
-    const fence = await this.redis.eval(lua, 2, lockKey, fenceKey, token, String(ttlMs));
+    const fence = (await this.redis.eval(lua, 2, lockKey, fenceKey, token, String(ttlMs))) as
+      | number
+      | null;
     if (fence === null) return undefined;
     return { key, token, fence: Number(fence), expiresAt: Date.now() + ttlMs };
   }
@@ -236,6 +263,8 @@ export class RedisStore implements SharedStore {
 
 export async function createStore(storeType?: string, redisUrl?: string): Promise<SharedStore> {
   const type = storeType ?? process.env.X402_STORE ?? "memory";
+  if (!["memory", "sqlite", "redis"].includes(type))
+    throw new Error("X402_STORE must be memory, sqlite or redis");
   if (type === "redis") {
     const url = redisUrl ?? process.env.REDIS_URL;
     if (!url) throw new Error("X402_STORE=redis requires REDIS_URL");

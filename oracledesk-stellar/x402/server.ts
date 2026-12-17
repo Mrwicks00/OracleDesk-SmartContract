@@ -1,7 +1,14 @@
 import "dotenv/config";
 import { pathToFileURL } from "node:url";
 import { rpc } from "@stellar/stellar-sdk";
-import { MemoryPaymentLedger, SqlitePaymentLedger } from "./payment-ledger.js";
+import {
+  MemoryPaymentLedger,
+  SqlitePaymentLedger,
+  type PaymentLedger,
+} from "./payment-ledger.js";
+import { createStore, RedisStore, type SharedStore } from "./store.js";
+import { PaymentLeases, instanceId } from "./payment-leases.js";
+import { assertRedisDurable, RedisPaymentLedger } from "./redis-payment-ledger.js";
 import {
   createTraceApi,
   MapTraceRepository,
@@ -67,21 +74,93 @@ export async function buildRepository(
   };
 }
 
+export type StoreKind = "memory" | "sqlite" | "redis";
+
+/**
+ * #343: `X402_STORE` picks the payment ledger (default `sqlite`).
+ * `X402_LEDGER` is a deprecated alias, used only when `X402_STORE` is unset.
+ */
+export function storeKindFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (msg: string) => void = (msg) => logger.warn({ event: "x402_config_deprecated" }, msg),
+): StoreKind {
+  const legacy = env.X402_LEDGER;
+  if (legacy !== undefined)
+    warn(
+      env.X402_STORE === undefined
+        ? "X402_LEDGER is deprecated; use X402_STORE"
+        : "X402_LEDGER is deprecated and ignored because X402_STORE is set",
+    );
+  const kind = env.X402_STORE ?? legacy ?? "sqlite";
+  if (kind !== "memory" && kind !== "sqlite" && kind !== "redis")
+    throw new Error("X402_STORE must be memory, sqlite or redis");
+  return kind;
+}
+
+export interface BuiltLedger {
+  kind: StoreKind;
+  store: SharedStore;
+  ledger: PaymentLedger;
+  leases: PaymentLeases;
+  /** Closes the ledger, then the store (which owns the Redis connection). */
+  close(): Promise<void>;
+}
+
+/**
+ * Builds the store, the ledger it selects and the payment leases.
+ * `memory`/`sqlite` are single-instance: leases live in this process.
+ * `redis` shares the ledger and the leases across replicas and refuses a
+ * Redis without AOF unless `X402_ALLOW_VOLATILE_REDIS=1`.
+ */
+export async function buildLedger(env: NodeJS.ProcessEnv = process.env): Promise<BuiltLedger> {
+  const kind = storeKindFromEnv(env);
+  const store = await createStore(kind, env.REDIS_URL);
+  let ledger: PaymentLedger;
+  try {
+    if (kind === "redis") {
+      const client = (store as RedisStore).client;
+      await assertRedisDurable(client, env.X402_ALLOW_VOLATILE_REDIS === "1");
+      ledger = new RedisPaymentLedger(client, {
+        retentionMs: Number(env.X402_LEDGER_RETENTION_DAYS ?? 30) * 86_400_000,
+        maxRecordBytes: Number(env.X402_REDIS_MAX_RECORD_BYTES ?? 1024 * 1024),
+      });
+    } else if (kind === "memory") ledger = new MemoryPaymentLedger();
+    else ledger = new SqlitePaymentLedger(env.X402_LEDGER_PATH ?? "./.x402-ledger.sqlite");
+  } catch (error) {
+    await store.close();
+    throw error;
+  }
+  const leases = new PaymentLeases(store, {
+    ttlMs: Number(env.X402_LOCK_TTL_MS ?? 30_000),
+    owner: instanceId(env),
+    logger,
+  });
+  return {
+    kind,
+    store,
+    ledger,
+    leases,
+    async close() {
+      leases.stopRenewals();
+      ledger.close();
+      await store.close();
+    },
+  };
+}
+
 async function main() {
-  const mode = process.env.X402_LEDGER ?? "sqlite";
-  if (!["memory", "sqlite"].includes(mode))
-    throw new Error("X402_LEDGER must be memory or sqlite");
-  const ledgerPath = process.env.X402_LEDGER_PATH ?? "./.x402-ledger.sqlite";
-  const ledger =
-    mode === "memory"
-      ? new MemoryPaymentLedger()
-      : new SqlitePaymentLedger(ledgerPath);
+  const built0 = await buildLedger();
+  const { ledger, leases } = built0;
+  logger.info(
+    { event: "x402_store", store: built0.kind, instance: leases.owner, leaseTtlMs: leases.ttlMs },
+    "x402 payment ledger ready",
+  );
   // Refunds (#279): settled-but-undelivered payments past the redelivery
   // window are refunded from a dedicated account. Fail fast on a missing key.
   const refundPolicy = refundPolicyFromEnv(process.env);
   const refundsEnabled = process.env.X402_REFUNDS_ENABLED === "1";
   if (refundsEnabled && !process.env.X402_REFUND_SECRET) {
-    ledger.close();
+    await built0.close();
     throw new Error("X402_REFUNDS_ENABLED=1 requires X402_REFUND_SECRET");
   }
   const refundExecutor = refundsEnabled
@@ -102,9 +181,9 @@ async function main() {
   let reconcileTimer: ReturnType<typeof setInterval> | undefined;
   // Select settling entries older than the bound and mark them indeterminate
   // (the reconciler then decides their fate from chain state). Live requests
-  // owned by another replica are never touched.
+  // owned by another replica are never touched: a held lease skips the row.
   const reconcile = () =>
-    ledger.reconcileStuck(settleBound).then((n) => {
+    ledger.reconcileStuck(settleBound, { isLeaseHeld: (id) => leases.isHeld(id) }).then((n) => {
       if (n > 0)
         logger.warn(
           { event: "x402_reconciled", count: n },
@@ -113,6 +192,7 @@ async function main() {
     }).catch((err) =>
       logger.error({ event: "x402_reconcile_failed", err }, "reconciliation error"),
     );
+  void reconcile();
   reconcileTimer = setInterval(reconcile, reconcileMs);
   // #330: fails startup when receipts are configured (or required) but the
   // key set is missing or invalid; payments are never settled unreceipted.
@@ -121,7 +201,7 @@ async function main() {
     receiptSigner = await receiptSignerFromEnv();
   } catch (error) {
     if (reconcileTimer) clearInterval(reconcileTimer);
-    ledger.close();
+    await built0.close();
     throw error;
   }
   const built = await buildRepository();
@@ -160,6 +240,7 @@ async function main() {
     metrics,
     receiptSigner,
     ledger,
+    leases,
     redeliveryWindowSecs: refundPolicy.redeliveryWindowMs / 1000,
     ledgerSequence: async (network) => {
       return (
@@ -183,7 +264,8 @@ async function main() {
   try {
     await app.locals.ready;
   } catch (error) {
-    ledger.close();
+    if (reconcileTimer) clearInterval(reconcileTimer);
+    await built0.close();
     throw error;
   }
   logger.info(
@@ -231,8 +313,11 @@ async function main() {
       if (sweeper) clearInterval(sweeper);
       if (reconcileTimer) clearInterval(reconcileTimer);
       metricsServer?.close();
+      // In-flight requests release their leases before close() calls back.
       server.close(() => {
-        ledger.close();
+        void built0.close().catch((err) =>
+          logger.error({ err }, "x402 store close failed"),
+        );
       });
     });
 }

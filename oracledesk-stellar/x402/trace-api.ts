@@ -24,12 +24,15 @@ import {
 } from "./trace-verification.js";
 import {
   LedgerConflict,
+  LIVE_STATES,
   MemoryPaymentLedger,
   paymentIdentity,
+  type FencedTransition,
   type PaymentLedger,
   type PaymentEntry,
   type RefundState,
 } from "./payment-ledger.js";
+import { LeaseLostError, type PaymentLease, type PaymentLeases } from "./payment-leases.js";
 import { approveRefund, rejectRefund } from "./refunds.js";
 import {
   decodeCursor,
@@ -151,6 +154,15 @@ export interface TraceApiOptions {
   metrics?: X402Metrics;
   /** #330: when set, every settled payment gets a signed delivery receipt. */
   receiptSigner?: ReceiptSigner;
+  /**
+   * #343: per-payment leases. When set, a payment is claimed, verified,
+   * settled and delivered only under its lease, and every ledger transition
+   * carries the lease's fence. Concurrent requests for a leased payment get
+   * 409 `payment_in_progress`; a live row whose lease expired is taken over
+   * (`verifying`) or made `indeterminate` (`settling`). Without it, the
+   * single-process behaviour is unchanged.
+   */
+  leases?: PaymentLeases;
 }
 
 function queryDigest(value: string): string {
@@ -353,15 +365,15 @@ async function loadVerifiedTrace(
 /** #328: counts every durable ledger transition, with no extra awaits. */
 function instrumentLedger(inner: PaymentLedger, metrics: X402Metrics): PaymentLedger {
   return {
-    claim: (e) => inner.claim(e),
+    claim: (e, fence) => inner.claim(e, fence),
     get: (id) => inner.get(id),
-    reconcileStuck: (ms) => inner.reconcileStuck(ms),
+    reconcileStuck: (ms, opts) => inner.reconcileStuck(ms, opts),
     listByState: (states, ms, limit) => inner.listByState(states, ms, limit),
     refunds: inner.refunds,
     countByState: () => inner.countByState(),
     close: () => inner.close(),
-    transition: (id, from, to, patch) =>
-      inner.transition(id, from, to, patch).then((entry) => {
+    transition: (id, from, to, patch, f) =>
+      inner.transition(id, from, to, patch, f).then((entry) => {
         metrics.observeTransition(from, to);
         return entry;
       }),
@@ -436,6 +448,11 @@ export function createTraceApi(options: TraceApiOptions): Express {
     });
   const ledger = instrumentLedger(baseLedger, metrics);
   const signer = options.receiptSigner;
+  const leases = options.leases;
+  /** Leases of this process's in-flight settlements, for the SDK hook. */
+  const settling = new Map<string, PaymentLease>();
+  const fenceOf = (lease: PaymentLease | undefined): FencedTransition | undefined =>
+    lease && { fence: lease.fence, owner: lease.owner };
   const app = express();
   const cursorKeys = options.cursorKeys ?? parseCursorKeys() ?? {
     current: { kid: "default", secret: "x402-development-cursor-key" },
@@ -486,19 +503,26 @@ export function createTraceApi(options: TraceApiOptions): Express {
       }).paymentId;
       const entry = await ledger.get(id);
       const state = entry?.state;
-      if (state === "settling") {
-        if (error instanceof FacilitatorTimeoutError) {
-          await ledger.transition(id, ["settling"], "indeterminate", {
-            error: String(error),
-          });
-        } else {
-          // #300: persist facilitator tx hash on failure, use failed_unconfirmed
-          // so the reconciler can check on-chain whether it actually settled.
-          await ledger.transition(id, ["settling"], "failed_unconfirmed", {
-            error: String(error),
-            facilitatorTx: (paymentPayload as { transaction?: string }).transaction,
-          });
+      // #343: only this process's own in-flight lease may move the row.
+      const f = fenceOf(settling.get(id));
+      try {
+        if (state === "settling") {
+          if (error instanceof FacilitatorTimeoutError) {
+            await ledger.transition(id, ["settling"], "indeterminate", {
+              error: String(error),
+            }, f);
+          } else {
+            // #300: persist facilitator tx hash on failure, use failed_unconfirmed
+            // so the reconciler can check on-chain whether it actually settled.
+            await ledger.transition(id, ["settling"], "failed_unconfirmed", {
+              error: String(error),
+              facilitatorTx: (paymentPayload as { transaction?: string }).transaction,
+            }, f);
+          }
         }
+      } catch (err) {
+        if (!(err instanceof LedgerConflict)) throw err;
+        log.warn({ event: "x402_settle_failure_fenced", paymentId: id, err }, "settle failure not recorded: entry owned by another lease");
       }
       if (error instanceof FacilitatorTimeoutError)
         log.error(
@@ -724,6 +748,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
   app.get("/traces/:traceId", async (req, res) => {
     let paymentId: string | undefined;
     let ownsClaim = false;
+    let lease: PaymentLease | undefined;
     let stage: Stage = "prepare";
     let network: string | undefined;
     let plog: Logger = req.log;
@@ -731,10 +756,10 @@ export function createTraceApi(options: TraceApiOptions): Express {
       | Extract<HTTPProcessResult, { type: "payment-verified" }>
       | undefined;
     const traceId = String(req.params.traceId);
-    function deliver(entry: PaymentEntry, replay: boolean) {
+    function deliver(entry: PaymentEntry, replay: boolean, f?: FencedTransition) {
       if (!replay) res.on("finish", () => {
         void ledger
-          .transition(entry.paymentId, ["settled", "delivered"], "delivered")
+          .transition(entry.paymentId, ["settled", "delivered"], "delivered", {}, f)
           .catch((err) =>
             plog.error({ err }, "x402 payment delivery record failed"),
           );
@@ -891,12 +916,16 @@ export function createTraceApi(options: TraceApiOptions): Express {
             deliver(existing, true);
             return;
           }
-          res.set("Retry-After", "2");
-          fail(res, "payment_conflict", {
-            message: `Payment ${existing.state}; do not repay without reconciliation`,
-            retryAfter: 2,
-          });
-          return;
+          // #343: with leases, a live row may have been abandoned by a replica
+          // whose lease expired: it is resolved under the lease below.
+          if (!(leases && LIVE_STATES.includes(existing.state))) {
+            res.set("Retry-After", "2");
+            fail(res, "payment_conflict", {
+              message: `Payment ${existing.state}; do not repay without reconciliation`,
+              retryAfter: 2,
+            });
+            return;
+          }
         }
         // Only a new payment is subject to its authorization expiry and
         // ledger bounds; a settled one is replayed by `settledAt` above.
@@ -1002,6 +1031,17 @@ export function createTraceApi(options: TraceApiOptions): Express {
           return;
         }
         const identity = paymentIdentity(payload);
+        if (leases) {
+          // #343: nothing fallible sits between acquire and claim, so a fence
+          // above 1 with no ledger row means the row was lost (Redis ledger).
+          lease = await leases.acquire(paymentId);
+          if (!lease) {
+            res.set("Retry-After", "2");
+            fail(res, "payment_in_progress", { retryAfter: 2 });
+            return;
+          }
+          plog = plog.child({ fence: lease.fence });
+        }
         const claim = await ledger.claim({
           paymentId,
           traceId,
@@ -1017,11 +1057,33 @@ export function createTraceApi(options: TraceApiOptions): Express {
           responseBody: body,
           traceBytes: Buffer.from(prepared.bytes).toString("base64"),
           requirementsKey: requirementsKey(payload),
-        });
-        if (!claim.created) {
+          ...(lease ? { owner: lease.owner } : {}),
+        }, lease?.fence);
+        const current = claim.entry;
+        if (!claim.created && lease && current.state === "verifying" && samePurchase(current, payload, traceId)) {
+          // The previous owner's lease expired before it settled: take the row
+          // over with this higher fence. Its late transitions now conflict.
+          await ledger.transition(paymentId, ["verifying"], "verifying", {}, fenceOf(lease));
+          plog.warn({ event: "x402_payment_takeover", previousOwner: current.owner, previousFence: current.fence }, "x402 payment taken over from an expired lease");
+        } else if (!claim.created && lease && current.state === "settling") {
+          // The previous owner may already have broadcast the transaction:
+          // never settle again; the reconciler decides from chain state.
+          await ledger.transition(paymentId, ["settling"], "indeterminate", {
+            error: "Settling owner's lease expired; outcome unknown, inspect before reconciliation",
+          }, fenceOf(lease));
+          metrics.observeError("settle_indeterminate");
+          plog.error({ event: "x402_settlement_indeterminate", stage: "takeover", previousOwner: current.owner, previousFence: current.fence }, "x402 settlement indeterminate after lease expiry");
+          fail(res, "settle_indeterminate", { paymentId });
+          return;
+        } else if (!claim.created && lease && (current.state === "settled" || current.state === "delivered")) {
+          // Settled between the first read and the lease: replay on retry.
+          res.set("Retry-After", "1");
+          fail(res, "payment_in_progress", { retryAfter: 1 });
+          return;
+        } else if (!claim.created) {
           res.set("Retry-After", "2");
           fail(res, "payment_conflict", {
-            message: "Payment in progress",
+            message: lease ? `Payment ${current.state}; do not repay without reconciliation` : "Payment in progress",
             retryAfter: 2,
           });
           return;
@@ -1042,7 +1104,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
         if (paymentId) {
           await ledger.transition(paymentId, ["verifying"], "failed", {
             error: "Payment verification rejected",
-          });
+          }, fenceOf(lease));
           metrics.observeStage("verify", "error", network, verifyMs / 1000);
           metrics.observeError("verify_rejected");
           plog.info({ stage: "verify", outcome: "rejected" }, "x402 payment verification rejected");
@@ -1075,7 +1137,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           if (paymentId)
             await ledger.transition(paymentId, ["verifying"], "failed", {
               error: "verdict changed before settlement",
-            }).catch(() => {});
+            }, fenceOf(lease)).catch(() => {});
           if (verified)
             await verified.cancellationDispatcher
               .cancel({ reason: "handler_threw", error: new Error("verdict changed") })
@@ -1093,7 +1155,15 @@ export function createTraceApi(options: TraceApiOptions): Express {
       // Timing uses performance.now() only: no await is added between the
       // durable verifying → settling CAS and the facilitator settle call.
       const settleStart = performance.now();
-      await ledger.transition(paymentId, ["verifying"], "settling");
+      // #343: a lease believed lost never starts a settle; a stale belief is
+      // caught by the fenced CAS. After the CAS nothing can abort the settle.
+      if (lease) {
+        leases!.assertHeld(lease);
+        settling.set(paymentId, lease);
+      }
+      await ledger.transition(paymentId, ["verifying"], "settling", {
+        settleStartedAt: Date.now(),
+      }, fenceOf(lease));
       const s = await http.processSettlement(
         result.paymentPayload,
         result.paymentRequirements,
@@ -1111,7 +1181,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
           await ledger.transition(paymentId, ["settling"], "failed_unconfirmed", {
             error: s.errorReason,
             facilitatorTx: s.transaction,
-          });
+          }, fenceOf(lease));
         if ((await ledger.get(paymentId))?.state === "indeterminate") {
           metrics.observeStage("settle", "timeout", network, settleMs / 1000);
           plog.error(
@@ -1162,18 +1232,40 @@ export function createTraceApi(options: TraceApiOptions): Express {
             plog,
           )
         : undefined;
-      const entry = await ledger.transition(
-        paymentId,
-        ["settling"],
-        "settled",
-        {
-          settlementTx: s.transaction,
-          payer: s.payer,
-          paymentResponseHeader: responseHeader,
-          settledAt,
-          receipt,
-        },
-      );
+      let entry: PaymentEntry;
+      try {
+        entry = await ledger.transition(
+          paymentId,
+          ["settling"],
+          "settled",
+          {
+            settlementTx: s.transaction,
+            payer: s.payer,
+            paymentResponseHeader: responseHeader,
+            settledAt,
+            receipt,
+          },
+          fenceOf(lease),
+        );
+      } catch (error) {
+        if (!(error instanceof LedgerConflict)) throw error;
+        // #343: another lease took the row over while this settle ran (it is
+        // indeterminate now). The transfer did happen: log it for the
+        // operator and never deliver from an entry this request does not own.
+        plog.error(
+          { event: "x402_settled_after_takeover", transaction: s.transaction, err: error },
+          "x402 settlement completed after losing the payment lease",
+        );
+        await ledger
+          .transition(paymentId, ["settling"], "indeterminate", {
+            error: "Settled after losing the payment lease; inspect before reconciliation",
+            facilitatorTx: s.transaction,
+          }, fenceOf(lease))
+          .catch(() => {});
+        metrics.observeStage("settle", "error", network, settleMs / 1000);
+        fail(res, "settle_indeterminate", { paymentId, transaction: s.transaction });
+        return;
+      }
       stage = "deliver";
       // Set X-Trace-Verdict header when a verdict was recorded at sale (#306).
       if (verdictAtSale) {
@@ -1186,7 +1278,7 @@ export function createTraceApi(options: TraceApiOptions): Express {
               : "";
         res.set("X-Trace-Verdict", `${tag}${reason}`);
       }
-      deliver(entry, false);
+      deliver(entry, false, fenceOf(lease));
       plog.info(
         { stage: "delivered", verifyMs, settleMs, bytes: prepared.bytes.byteLength },
         "x402 trace delivered",
@@ -1205,13 +1297,19 @@ export function createTraceApi(options: TraceApiOptions): Express {
           await ledger
             .transition(paymentId, ["settling"], "indeterminate", {
               error: "Settlement interrupted; operator reconciliation required",
-            })
+            }, fenceOf(lease))
             .catch(() => {});
-        else if (e?.state === "verifying")
+        // A lost lease or a lost fenced CAS leaves `verifying` to its new
+        // owner (or to a retry's takeover): nothing was settled here.
+        else if (
+          e?.state === "verifying" &&
+          !(error instanceof LeaseLostError) &&
+          !(error instanceof LedgerConflict)
+        )
           await ledger
             .transition(paymentId, ["verifying"], "failed", {
               error: "Payment processing interrupted",
-            })
+            }, fenceOf(lease))
             .catch(() => {});
       }
       const typed = toX402Error(error, stage);
@@ -1226,10 +1324,16 @@ export function createTraceApi(options: TraceApiOptions): Express {
       if (!res.headersSent) {
         if (typed.kind === "registry_restore_required" || typed.kind === "registry_unavailable")
           res.set("Retry-After", "30");
+        if (typed.kind === "payment_conflict") res.set("Retry-After", "2");
         res.status(typed.status).json({
           ...typed.toJSON(),
           ...(paymentId ? { paymentId } : {}),
         });
+      }
+    } finally {
+      if (lease) {
+        if (paymentId) settling.delete(paymentId);
+        await leases!.release(lease);
       }
     }
   });

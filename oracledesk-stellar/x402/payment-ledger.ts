@@ -66,6 +66,15 @@ export interface PaymentEntry {
   receipt?: string;
   /** #330: receipt issued lazily on replay for a pre-receipt settlement. */
   receiptBackfilled?: boolean;
+  /**
+   * #343: fencing token of the lease that last wrote this entry. A fenced
+   * transition with a lower fence is refused (`LedgerConflict`).
+   */
+  fence?: number;
+  /** #343: replica that last wrote this entry (`X402_INSTANCE_ID` or hostname). */
+  owner?: string;
+  /** #343: unix ms of the durable verifying -> settling CAS. */
+  settleStartedAt?: number;
   expiresAt: number;
   createdAt: number;
   updatedAt: number;
@@ -74,18 +83,49 @@ export type PaymentClaim = Omit<
   PaymentEntry,
   "state" | "createdAt" | "updatedAt"
 >;
+/**
+ * #343: the lease a transition is made under. `fence` comes from
+ * `PaymentLeases.acquire` and increases monotonically per payment.
+ */
+export interface FencedTransition {
+  fence: number;
+  owner?: string;
+}
+export interface ReconcileOptions {
+  /**
+   * True while some replica holds the payment's lease. Rows whose lease is
+   * held are live and never reconciled. The Redis ledger checks the lock key
+   * inside its script instead.
+   */
+  isLeaseHeld?: (paymentId: string) => Promise<boolean>;
+}
 export interface PaymentLedger {
+  /**
+   * Creates the entry in `verifying`, or returns the existing one unchanged.
+   * `fence` is stored on a created entry.
+   */
   claim(
     entry: PaymentClaim,
+    fence?: number,
   ): Promise<{ created: boolean; entry: PaymentEntry }>;
+  /**
+   * CAS on `from`. With `f`, the fencing rule applies too (see `checkFence`).
+   * Unfenced transitions are for single-owner paths (replay, refunds,
+   * reconciliation) that never move a live payment.
+   */
   transition(
     id: string,
     from: PaymentState[],
     to: PaymentState,
     patch?: Partial<PaymentEntry>,
+    f?: FencedTransition,
   ): Promise<PaymentEntry>;
   get(id: string): Promise<PaymentEntry | undefined>;
-  reconcileStuck(olderThanMs: number): Promise<number>;
+  /**
+   * Moves `verifying`/`settling` entries not updated for `olderThanMs` to
+   * `indeterminate`, skipping every entry whose lease is still held.
+   */
+  reconcileStuck(olderThanMs: number, opts?: ReconcileOptions): Promise<number>;
   /** Entries in `states` not updated for `olderThanMs`, oldest first. */
   listByState(
     states: PaymentState[],
@@ -135,59 +175,87 @@ export interface RefundStore {
     limit: number,
   ): Promise<{ items: RefundRecord[]; next?: number }>;
 }
-export class LedgerConflict extends Error {}
+export class LedgerConflict extends Error {
+  override name = "LedgerConflict";
+}
+
+/** States a lease takeover may start from (#343). */
+export const LIVE_STATES: readonly PaymentState[] = ["verifying", "settling"];
+
+/**
+ * #343 fencing rule, shared by every ledger (the Redis Lua script implements
+ * the same rule):
+ * - a stored fence above `f.fence` is a stale owner: refused;
+ * - an equal fence is the current owner: allowed;
+ * - a higher fence is a takeover, allowed only from `verifying`, or from
+ *   `settling` to `indeterminate` (the previous owner may already have
+ *   broadcast the transaction, so a settling row never settles again).
+ */
+export function checkFence(
+  id: string,
+  stored: Pick<PaymentEntry, "state" | "fence">,
+  to: PaymentState,
+  f: FencedTransition | undefined,
+): void {
+  if (!f) return;
+  const current = stored.fence ?? 0;
+  if (current > f.fence)
+    throw new LedgerConflict(
+      `Payment ${id}: stale fence ${f.fence} (current ${current})`,
+    );
+  if (
+    current < f.fence &&
+    stored.state !== "verifying" &&
+    !(stored.state === "settling" && to === "indeterminate")
+  )
+    throw new LedgerConflict(
+      `Payment ${id}: takeover from ${stored.state} to ${to} refused`,
+    );
+}
+/** Patchable fields: identity, expiry, fence and owner are immutable here. */
+export const PATCH_FIELDS = [
+  "payer",
+  "settlementTx",
+  "facilitatorTx",
+  "innerTxHash",
+  "maxLedger",
+  "auths",
+  "paymentResponseHeader",
+  "responseBody",
+  "error",
+  "reconciledAt",
+  "reconcileReason",
+  "settledAt",
+  "refundId",
+  "refundTx",
+  "refundAttempts",
+  "refundLastError",
+  "refundReview",
+  "receipt",
+  "receiptBackfilled",
+  "settleStartedAt",
+] as const satisfies readonly (keyof PaymentEntry)[];
+
+/** The part of `patch` a transition may write, without undefined values. */
+export function allowedPatch(patch: Partial<PaymentEntry>): Partial<PaymentEntry> {
+  const out: Record<string, unknown> = {};
+  for (const k of PATCH_FIELDS) if (patch[k] !== undefined) out[k] = patch[k];
+  return out as Partial<PaymentEntry>;
+}
+
 function updated(
   entry: PaymentEntry,
   to: PaymentState,
   patch: Partial<PaymentEntry>,
+  f?: FencedTransition,
 ): PaymentEntry {
   // Identity and expiry are immutable, even if an adapter passes a broad patch.
-  const {
-    payer,
-    settlementTx,
-    facilitatorTx,
-    innerTxHash,
-    maxLedger,
-    auths,
-    paymentResponseHeader,
-    responseBody,
-    error,
-    reconciledAt,
-    reconcileReason,
-    settledAt,
-    refundId,
-    refundTx,
-    refundAttempts,
-    refundLastError,
-    refundReview,
-    receipt,
-    receiptBackfilled,
-  } = patch;
   return {
     ...entry,
-    ...Object.fromEntries(
-      Object.entries({
-        payer,
-        settlementTx,
-        facilitatorTx,
-        innerTxHash,
-        maxLedger,
-        auths,
-        paymentResponseHeader,
-        responseBody,
-        error,
-        reconciledAt,
-        reconcileReason,
-        settledAt,
-        refundId,
-        refundTx,
-        refundAttempts,
-        refundLastError,
-        refundReview,
-        receipt,
-        receiptBackfilled,
-      }).filter(([, v]) => v !== undefined),
-    ),
+    ...allowedPatch(patch),
+    // An equal fence is the current owner: only a takeover rewrites it.
+    ...(f && f.fence !== (entry.fence ?? 0) ? { fence: f.fence } : {}),
+    ...(f?.owner ? { owner: f.owner } : {}),
     state: to,
     updatedAt: Date.now(),
   };
@@ -225,14 +293,42 @@ class MemoryRefundStore implements RefundStore {
   }
 }
 
+/**
+ * Marks one stale live entry indeterminate unless its lease is held. The
+ * transition is fenced at the fence read here, so an owner that took the
+ * lease and re-fenced the row in between makes this a no-op.
+ */
+async function reconcileOne(
+  ledger: PaymentLedger,
+  id: string,
+  e: PaymentEntry,
+  opts: ReconcileOptions,
+): Promise<boolean> {
+  if (opts.isLeaseHeld && (await opts.isLeaseHeld(id))) return false;
+  try {
+    await ledger.transition(
+      id,
+      [e.state],
+      "indeterminate",
+      { error: "Interrupted payment; inspect before reconciliation" },
+      { fence: e.fence ?? 0 },
+    );
+    return true;
+  } catch (error) {
+    if (error instanceof LedgerConflict) return false;
+    throw error;
+  }
+}
+
 export class MemoryPaymentLedger implements PaymentLedger {
   private entries = new Map<string, PaymentEntry>();
   readonly refunds: RefundStore = new MemoryRefundStore();
-  async claim(e: PaymentClaim) {
+  async claim(e: PaymentClaim, fence?: number) {
     const existing = this.entries.get(e.paymentId);
     if (existing) return { created: false, entry: structuredClone(existing) };
     const entry: PaymentEntry = {
       ...e,
+      ...(fence !== undefined ? { fence } : {}),
       state: "verifying",
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -249,26 +345,25 @@ export class MemoryPaymentLedger implements PaymentLedger {
     from: PaymentState[],
     to: PaymentState,
     patch: Partial<PaymentEntry> = {},
+    f?: FencedTransition,
   ) {
     const e = this.entries.get(id);
     if (!e || !from.includes(e.state))
       throw new LedgerConflict(`Payment ${id}: state conflict`);
-    const next = updated(e, to, patch);
+    checkFence(id, e, to, f);
+    const next = updated(e, to, patch, f);
     this.entries.set(id, next);
     return structuredClone(next);
   }
-  async reconcileStuck(olderThanMs: number) {
+  async reconcileStuck(olderThanMs: number, opts: ReconcileOptions = {}) {
     let count = 0;
-    for (const [id, e] of this.entries)
+    for (const [id, e] of [...this.entries])
       if (
-        ["verifying", "settling"].includes(e.state) &&
-        e.updatedAt <= Date.now() - olderThanMs
-      ) {
-        await this.transition(id, [e.state], "indeterminate", {
-          error: "Interrupted payment; inspect before reconciliation",
-        });
+        LIVE_STATES.includes(e.state) &&
+        e.updatedAt <= Date.now() - olderThanMs &&
+        (await reconcileOne(this, id, e, opts))
+      )
         count++;
-      }
     return count;
   }
   async listByState(states: PaymentState[], olderThanMs: number, limit: number) {
@@ -288,8 +383,26 @@ export class MemoryPaymentLedger implements PaymentLedger {
   close() {}
 }
 
-/** Current SQLite schema version (v2: refunds table, #279). */
-export const LEDGER_SCHEMA_VERSION = 2;
+/**
+ * Current SQLite schema version.
+ * v2: refunds table (#279). v3: `fence`, `owner`, `settle_started_at`
+ * columns on `payments` (#343; the issue calls it "v2", which #279 took).
+ */
+export const LEDGER_SCHEMA_VERSION = 3;
+const MIGRATIONS: Record<number, string> = {
+  // v1 -> v2
+  1: `CREATE TABLE IF NOT EXISTS refunds (
+        refund_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL, amount TEXT NOT NULL, asset TEXT NOT NULL,
+        payer TEXT NOT NULL, tx_hash TEXT, tx_xdr TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS payments_state_updated ON payments(state, updated_at);`,
+  // v2 -> v3: the fence is a column so the CAS can compare it in SQL.
+  2: `ALTER TABLE payments ADD COLUMN fence INTEGER;
+      ALTER TABLE payments ADD COLUMN owner TEXT;
+      ALTER TABLE payments ADD COLUMN settle_started_at INTEGER;`,
+};
 export class SqlitePaymentLedger implements PaymentLedger {
   private db: Database.Database;
   readonly refunds: RefundStore;
@@ -307,19 +420,18 @@ export class SqlitePaymentLedger implements PaymentLedger {
         const versions = this.db
           .prepare("SELECT version FROM schema_version")
           .all() as { version: number }[];
-        const version = versions[0]?.version;
-        if (versions.length !== 1 || (version !== 1 && version !== LEDGER_SCHEMA_VERSION))
+        let version = versions[0]?.version;
+        if (
+          versions.length !== 1 ||
+          version === undefined ||
+          version < 1 ||
+          version > LEDGER_SCHEMA_VERSION
+        )
           throw new Error("Unsupported payment ledger schema");
-        if (version === 1) {
-          this.db.exec(`CREATE TABLE IF NOT EXISTS refunds (
-            refund_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
-            state TEXT NOT NULL, amount TEXT NOT NULL, asset TEXT NOT NULL,
-            payer TEXT NOT NULL, tx_hash TEXT, tx_xdr TEXT,
-            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-          );
-          CREATE INDEX IF NOT EXISTS payments_state_updated ON payments(state, updated_at);`);
-          this.db.prepare("UPDATE schema_version SET version = ?").run(LEDGER_SCHEMA_VERSION);
-        }
+        // Each step runs once, in order, inside this IMMEDIATE transaction.
+        for (; version < LEDGER_SCHEMA_VERSION; version++)
+          this.db.exec(MIGRATIONS[version]!);
+        this.db.prepare("UPDATE schema_version SET version = ?").run(version);
       }).immediate();
     } catch (error) {
       this.db.close();
@@ -327,16 +439,26 @@ export class SqlitePaymentLedger implements PaymentLedger {
     }
     this.refunds = new SqliteRefundStore(this.db);
   }
-  async claim(e: PaymentClaim) {
+  async claim(e: PaymentClaim, fence?: number) {
     const entry: PaymentEntry = {
       ...e,
+      ...(fence !== undefined ? { fence } : {}),
       state: "verifying",
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
     const result = this.db
-      .prepare("INSERT OR IGNORE INTO payments VALUES (?, ?, ?, ?)")
-      .run(e.paymentId, entry.state, entry.updatedAt, JSON.stringify(entry));
+      .prepare(
+        "INSERT OR IGNORE INTO payments (payment_id, state, updated_at, entry, fence, owner) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        e.paymentId,
+        entry.state,
+        entry.updatedAt,
+        JSON.stringify(entry),
+        entry.fence ?? null,
+        entry.owner ?? null,
+      );
     return {
       created: result.changes === 1,
       entry: (await this.get(e.paymentId))!,
@@ -353,6 +475,7 @@ export class SqlitePaymentLedger implements PaymentLedger {
     from: PaymentState[],
     to: PaymentState,
     patch: Partial<PaymentEntry> = {},
+    f?: FencedTransition,
   ) {
     return this.db.transaction(() => {
       const row = this.db
@@ -361,31 +484,41 @@ export class SqlitePaymentLedger implements PaymentLedger {
       const e: PaymentEntry | undefined = row && JSON.parse(row.entry);
       if (!e || !from.includes(e.state))
         throw new LedgerConflict(`Payment ${id}: state conflict`);
-      const next = updated(e, to, patch);
+      checkFence(id, e, to, f);
+      const next = updated(e, to, patch, f);
       const result = this.db
         .prepare(
-          "UPDATE payments SET state=?, updated_at=?, entry=? WHERE payment_id=? AND state=?",
+          `UPDATE payments SET state=?, updated_at=?, entry=?, fence=?, owner=?, settle_started_at=?
+           WHERE payment_id=? AND state=? AND COALESCE(fence, 0)=?`,
         )
-        .run(to, next.updatedAt, JSON.stringify(next), id, e.state);
+        .run(
+          to,
+          next.updatedAt,
+          JSON.stringify(next),
+          next.fence ?? null,
+          next.owner ?? null,
+          next.settleStartedAt ?? null,
+          id,
+          e.state,
+          e.fence ?? 0,
+        );
       if (result.changes !== 1)
         throw new LedgerConflict(`Payment ${id}: state conflict`);
       return next;
     })();
   }
-  async reconcileStuck(olderThanMs: number) {
+  async reconcileStuck(olderThanMs: number, opts: ReconcileOptions = {}) {
     const rows = this.db
       .prepare(
-        "SELECT payment_id FROM payments WHERE state IN ('verifying','settling') AND updated_at <= ?",
+        "SELECT entry FROM payments WHERE state IN ('verifying','settling') AND updated_at <= ?",
       )
-      .all(Date.now() - olderThanMs) as { payment_id: string }[];
-    for (const row of rows)
-      await this.transition(
-        row.payment_id,
-        ["verifying", "settling"],
-        "indeterminate",
-        { error: "Interrupted payment; inspect before reconciliation" },
-      );
-    return rows.length;
+      .all(Date.now() - olderThanMs) as { entry: string }[];
+    let count = 0;
+    for (const row of rows) {
+      const e = JSON.parse(row.entry) as PaymentEntry;
+      if (await reconcileOne(this, e.paymentId, e, opts)) count++;
+    }
+    return count;
   }
   async listByState(states: PaymentState[], olderThanMs: number, limit: number) {
     if (!states.length) return [];

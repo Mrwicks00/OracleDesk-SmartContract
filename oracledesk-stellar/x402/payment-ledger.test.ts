@@ -219,7 +219,7 @@ test("SQLite v1 -> v2 migration keeps rows and is idempotent", () => {
       new SqlitePaymentLedger(path).close();
       // Unknown versions are still refused.
       const future = new Database(path);
-      future.exec("UPDATE schema_version SET version = 3");
+      future.exec(`UPDATE schema_version SET version = ${LEDGER_SCHEMA_VERSION + 1}`);
       future.close();
       assert.throws(() => new SqlitePaymentLedger(path), /Unsupported/);
     })().finally(() => rmSync(dir, { recursive: true, force: true }));
@@ -369,3 +369,94 @@ for (const kind of ["memory", "sqlite"])
       ledger.close();
     }
   });
+
+// ----- #343 fenced transitions and schema v3 ---------------------------------
+
+import { fencedLedgerConformance } from "./test/ledger-conformance.js";
+import { MemoryStore } from "./store.js";
+import { PaymentLeases } from "./payment-leases.js";
+import { checkFence } from "./payment-ledger.js";
+
+for (const [name, make] of [
+  ["memory", () => new MemoryPaymentLedger()],
+  ["sqlite", () => new SqlitePaymentLedger(":memory:")],
+] as const)
+  fencedLedgerConformance({
+    name,
+    async open() {
+      const ledger = make();
+      const leases = new PaymentLeases(new MemoryStore(), { owner: "test" });
+      return {
+        ledger,
+        leases,
+        async close() {
+          leases.stopRenewals();
+          ledger.close();
+        },
+      };
+    },
+  });
+
+test("checkFence: the rule table", () => {
+  const ok = (state: string, stored: number | undefined, to: string, f: number) =>
+    assert.doesNotThrow(() => checkFence("p", { state: state as never, fence: stored }, to as never, { fence: f }));
+  const no = (state: string, stored: number | undefined, to: string, f: number) =>
+    assert.throws(() => checkFence("p", { state: state as never, fence: stored }, to as never, { fence: f }), LedgerConflict);
+  ok("settling", 3, "settled", 3);
+  no("settling", 3, "settled", 2);
+  ok("verifying", 3, "verifying", 4);
+  ok("verifying", undefined, "settling", 1);
+  ok("settling", 3, "indeterminate", 4);
+  no("settling", 3, "settled", 4);
+  no("settling", 3, "failed_unconfirmed", 4);
+  no("settled", 3, "delivered", 4);
+  no("indeterminate", 3, "indeterminate", 4);
+  assert.doesNotThrow(() => checkFence("p", { state: "settled", fence: 9 }, "delivered", undefined));
+});
+
+test("SQLite v2 -> v3 migration adds fence/owner/settle_started_at and keeps rows", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "x402-ledger-v2-"));
+  const path = join(dir, "ledger.sqlite");
+  try {
+    // A v2 file: v1 payments table plus the refunds table and index.
+    const v2 = new Database(path);
+    v2.exec(`CREATE TABLE schema_version (version INTEGER PRIMARY KEY);
+      INSERT INTO schema_version VALUES (2);
+      CREATE TABLE payments (payment_id TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at INTEGER NOT NULL, entry TEXT NOT NULL);
+      CREATE INDEX payments_state ON payments(state);
+      CREATE TABLE refunds (refund_id TEXT PRIMARY KEY, payment_id TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL, amount TEXT NOT NULL, asset TEXT NOT NULL, payer TEXT NOT NULL,
+        tx_hash TEXT, tx_xdr TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE INDEX payments_state_updated ON payments(state, updated_at);`);
+    const live = { ...claimOf("live"), state: "verifying", createdAt: 1, updatedAt: 1 };
+    v2.prepare("INSERT INTO payments VALUES (?, ?, ?, ?)").run("live", "verifying", 1, JSON.stringify(live));
+    v2.close();
+
+    let ledger = new SqlitePaymentLedger(path);
+    assert.deepEqual(await ledger.get("live"), live);
+    // An unfenced pre-v3 row is taken over by the first fence, then guarded.
+    await ledger.transition("live", ["verifying"], "verifying", {}, { fence: 5, owner: "r1" });
+    await ledger.transition("live", ["verifying"], "settling", { settleStartedAt: 42 }, { fence: 5 });
+    await assert.rejects(
+      ledger.transition("live", ["settling"], "settled", {}, { fence: 4 }),
+      LedgerConflict,
+    );
+    ledger.close();
+
+    const raw = new Database(path);
+    assert.deepEqual(raw.prepare("SELECT version FROM schema_version").all(), [{ version: 3 }]);
+    const cols = (raw.prepare("PRAGMA table_info(payments)").all() as { name: string }[]).map((c) => c.name);
+    for (const c of ["fence", "owner", "settle_started_at"]) assert.ok(cols.includes(c), c);
+    assert.deepEqual(
+      raw.prepare("SELECT state, fence, owner, settle_started_at FROM payments WHERE payment_id = 'live'").get(),
+      { state: "settling", fence: 5, owner: "r1", settle_started_at: 42 },
+    );
+    raw.close();
+    // Reopening a v3 file does not migrate again, and keeps the fence.
+    ledger = new SqlitePaymentLedger(path);
+    assert.equal((await ledger.get("live"))?.fence, 5);
+    ledger.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

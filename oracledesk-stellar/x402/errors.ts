@@ -91,6 +91,7 @@ export type X402ErrorKind =
   | "trace_invalid_json"
   | "ledger_unavailable"
   | "payment_conflict"
+  | "payment_in_progress"
   | "verdict_refused"
   | "internal";
 
@@ -111,6 +112,7 @@ export const X402_ERROR_KINDS: readonly X402ErrorKind[] = [
   "trace_invalid_json",
   "ledger_unavailable",
   "payment_conflict",
+  "payment_in_progress",
   "verdict_refused",
   "internal",
 ];
@@ -132,6 +134,7 @@ export const X402_ERROR_STATUS: Record<X402ErrorKind, number> = {
   trace_invalid_json: 502,
   ledger_unavailable: 503,
   payment_conflict: 409,
+  payment_in_progress: 409,
   verdict_refused: 410,
   internal: 502,
 };
@@ -154,6 +157,7 @@ const MESSAGES: Record<X402ErrorKind, string> = {
   trace_invalid_json: "Trace content is not valid JSON",
   ledger_unavailable: "Payment ledger unavailable",
   payment_conflict: "Payment conflicts with an existing purchase",
+  payment_in_progress: "Payment is being processed by another request; retry later",
   verdict_refused: "Trace verdict refused",
   internal: "Trace or payment processing failed",
 };
@@ -219,6 +223,10 @@ export function toX402Error(e: unknown, stage: Stage): X402Error {
     );
   if (name === "SqliteError")
     return new X402Error("ledger_unavailable", undefined, e);
+  // #343: a fenced CAS lost to another owner, or this request's lease
+  // expired. Nothing was settled by this request at that point.
+  if (name === "LedgerConflict" || name === "LeaseLostError")
+    return new X402Error("payment_conflict", undefined, e);
   if (stage === "verify")
     return classifyRegistryError(e).kind === "upstream"
       ? new X402Error("verify_unavailable", undefined, e)
