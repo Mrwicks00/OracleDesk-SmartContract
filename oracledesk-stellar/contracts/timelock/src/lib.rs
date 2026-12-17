@@ -22,6 +22,14 @@
 //! * **Emergency allow-list.** `emergency` can only bypass the delay for
 //!   `set_paused(true)` and `cancel_proposal`; every other call is rejected,
 //!   so the emergency key cannot become an instant admin.
+//!   Since #344 the resolver authenticates `cancel_proposal` as the market's
+//!   *guardian* (snapshotted at reveal), not as its admin, so the emergency
+//!   `cancel_proposal` path only works on a resolver whose guardian is this
+//!   timelock; with a distinct guardian the call fails its `require_auth`.
+//!   On a market at or above the resolver's veto threshold the cancel is
+//!   scheduled (delayed and vetoable) rather than immediate even from here.
+//!   The allow-list still matches by function name only, on any target;
+//!   scoping it by target is #255.
 
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, Env, Symbol,

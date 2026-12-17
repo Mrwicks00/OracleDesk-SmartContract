@@ -269,8 +269,9 @@ Independent resolution modes, all ultimately calling
   `Price`/`PriceScaled`/`PriceTwap` together.
 - **Attested**: m-of-n signer votes on a resolver-local
   `AttestedOutcome { Yes, No, Invalid }`; once `threshold` signers agree, a
-  dispute window opens; anyone can finalize after it elapses, or a guardian
-  (the resolver's `admin`) can `cancel_proposal` during the window.
+  dispute window opens; anyone can finalize after it elapses, or the
+  market's guardian (a role separate from the resolver's `admin` since #344,
+  snapshotted at reveal) can `cancel_proposal` during the window.
   Finalizing `Yes`/`No` calls market-core's `resolve`; finalizing `Invalid`
   calls `void_market` (every share redeems at 0.5) and emits
   `CommitteeVoided`, so signers who agree a question is unanswerable no
@@ -462,6 +463,44 @@ To limit administrative discretion:
 - **Audit trail**: Every guardian cancellation or void requires a typed `GuardianReason`
   (`StaleOracleFeed`, `CompromisedSigner`, `AmbiguousSpec`, `LivenessFailure`, `Other`),
   and emits a `GuardianAction` event with full contextual metadata.
+
+#### Guardian role, per-market snapshot and committee veto (#344)
+
+The guardian is not the admin. `DataKey::Guardian` holds a `GuardianRef`
+(`Address` or `Committee(id)` of the resolver's registry), set by the
+constructor's `guardian` argument and changed only by `propose_guardian`
+(admin) → `accept_guardian` (the new guardian) within 7 days, or withdrawn by
+`cancel_guardian_transfer` (admin). The admin keeps configuration
+(`propose_admin`, `set_evidence_config`, `set_veto_config`, wiring) and is
+expected to be the timelock (ADR 0008); the guardian can stay fast.
+
+- **Who acts.** Each reveal snapshots the current guardian into
+  `MarketGuardian(market_id)` (`market_guardian` view). `cancel_proposal`,
+  `guardian_void_market` and `settle_dispute` authenticate that guardian; a
+  market with no snapshot (unrevealed, or revealed before #344) uses the
+  global guardian, and only a resolver that never had one set falls back to
+  the admin. A committee guardian signs through the `_v2` entrypoints, which
+  take `signers: Vec<Address>` (distinct current members, at least the
+  threshold, each signing).
+- **How much one act can do.** With a `VetoConfig { committee_id,
+  threshold_sets, delay_secs }` set, a guardian act on a market whose
+  `sets_minted >= threshold_sets` is scheduled for `now + delay_secs`
+  (`delay_secs <= MAX_GUARDIAN_DELAY`, 2 days) instead of applied. The veto
+  committee, pinned at its scheduling epoch, can delete it by threshold
+  (`veto_guardian_act`). After `eta` anyone calls `execute_guardian_act`,
+  which re-checks the reason and the targeted proposal and either performs
+  the act or drops it. `guardian_options_v2` marks each reason `delayed` when
+  it would be scheduled, and `pending_guardian_act` exposes a pending act.
+- **Windows stay meaningful.** A pending act freezes `finalize_signers`
+  (`DisputeWindowOpen`) and `expire_dispute` (`GuardianActPending`) and blocks
+  a second guardian act; a cancel or `DisputeUpheld` void decided inside the
+  dispute window may execute after it. Dispute bonds are refunded only when
+  a void executes.
+- **Events.** `GuardianTransferProposed`, `GuardianChanged`,
+  `GuardianTransferCancelled`, `VetoConfigSet`, `GuardianActScheduled`,
+  `GuardianVetoCast`, `GuardianActVetoed`, `GuardianActExecuted` and
+  `GuardianActDropped`; `GuardianAction` is still emitted when a void or
+  cancel takes effect, immediate or executed.
 
 The resolver never depends on `market-core`'s Rust crate — see
 [ADR 0002](adr/0002-cross-contract-calls.md) for why, and what that trades
