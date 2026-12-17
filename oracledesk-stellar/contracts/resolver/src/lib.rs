@@ -4300,11 +4300,13 @@ impl Resolver {
         verdict: Verdict,
         signers: Option<&Vec<Address>>,
     ) -> Result<(), Error> {
+        // Authenticate first, like the other guardian entrypoints, so the
+        // signer tree is the same whatever the market's configuration.
+        Self::require_guardian(env, market_id, signers)?;
         let config: DisputableSignerConfig = Self::load(env, DataKey::Disputable(market_id))?;
         if config.escalation != Escalation::Guardian {
             return Err(Error::WrongMode);
         }
-        Self::require_guardian(env, market_id, signers)?;
         Self::assert_no_guardian_act(env, market_id)?;
         Self::open_dispute(env, market_id)?;
         let market_core: Address = Self::instance_get(env, DataKey::MarketCore)?;

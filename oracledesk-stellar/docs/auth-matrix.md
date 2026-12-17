@@ -114,8 +114,8 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `resolver` | `evidence_at` | View | spec-verified pure read |
 | `resolver` | `cancel_count` | View | spec-verified pure read |
 | `resolver` | `guardian_options` | View | spec-verified pure read |
-| `resolver` | `cancel_proposal` | Signer | Admin |
-| `resolver` | `guardian_void_market` | Signer | Admin |
+| `resolver` | `cancel_proposal` | Signer | Guardian |
+| `resolver` | `guardian_void_market` | Signer | Guardian |
 | `resolver` | `resolve_price` | Permissionless | anyone may submit an oracle price after close |
 | `resolver` | `resolve_twap` | Permissionless | anyone may resolve from the recorded TWAP |
 | `resolver` | `snapshot_price` | Signer | Signer |
@@ -129,13 +129,28 @@ Generated from `tests/auth_matrix/rows.rs`; do not edit by hand.
 | `resolver` | `current_round` | View | spec-verified pure read |
 | `resolver` | `finalize_signers` | Permissionless | anyone may finalise once the threshold is met |
 | `resolver` | `dispute` | Signer | Signer |
-| `resolver` | `settle_dispute` | Signer | Admin |
+| `resolver` | `settle_dispute` | Signer | Guardian |
 | `resolver` | `escalation_attest` | Signer | Signer |
 | `resolver` | `expire_dispute` | Permissionless | clock-driven cleanup |
 | `resolver` | `claim_dispute_bond` | Permissionless | pays the winning disputer; no admin discretion |
 | `resolver` | `state` | View | spec-verified pure read |
 | `resolver` | `spec_kind` | View | spec-verified pure read |
 | `resolver` | `trade_status` | View | spec-verified pure read |
+| `resolver` | `guardian` | View | spec-verified pure read |
+| `resolver` | `pending_guardian` | View | spec-verified pure read |
+| `resolver` | `market_guardian` | View | spec-verified pure read |
+| `resolver` | `propose_guardian` | Signer | Admin |
+| `resolver` | `accept_guardian` | Signer | PendingAdmin |
+| `resolver` | `cancel_guardian_transfer` | Signer | Admin |
+| `resolver` | `set_veto_config` | Signer | Admin |
+| `resolver` | `veto_config` | View | spec-verified pure read |
+| `resolver` | `pending_guardian_act` | View | spec-verified pure read |
+| `resolver` | `guardian_options_v2` | View | spec-verified pure read |
+| `resolver` | `cancel_proposal_v2` | Signer | Guardian |
+| `resolver` | `guardian_void_market_v2` | Signer | Guardian |
+| `resolver` | `settle_dispute_v2` | Signer | Guardian |
+| `resolver` | `execute_guardian_act` | Permissionless | anyone may execute a scheduled guardian act after its delay; the reason is re-checked |
+| `resolver` | `veto_guardian_act` | Signer | Signer |
 | `treasury` | `accept_predecessor` | Signer | Admin |
 | `treasury` | `assets_of` | View | spec-verified pure read |
 | `treasury` | `begin_migration` | Signer | Admin |

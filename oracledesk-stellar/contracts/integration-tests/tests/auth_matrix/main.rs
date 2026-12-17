@@ -647,6 +647,111 @@ fn auth_resolver_guardian_void_is_admin_only_and_nested_core_call_needs_no_signe
 }
 
 #[test]
+fn auth_resolver_guardian_is_distinct_from_admin_after_accept_guardian() {
+    // #344: once the guardian role is handed to `signer_b`, a guardian act on
+    // a market revealed afterwards is signed by `signer_b` alone, and the
+    // admin's signature no longer satisfies it.
+    let w = World::new();
+    let new_guardian = resolver::GuardianRef::Address(w.signer_b.clone());
+    let propose_args: Vec<Val> = (new_guardian.clone(),).into_val(&w.env);
+    w.env.set_auths(&[]);
+    w.resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.admin,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "propose_guardian",
+                args: propose_args.clone(),
+                sub_invokes: &[],
+            },
+        }])
+        .propose_guardian(&new_guardian);
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(
+            &w.env,
+            &w.admin,
+            &w.resolver_id,
+            "propose_guardian",
+            propose_args,
+            vec![],
+        )]
+    );
+
+    let accept_args: Vec<Val> = (Vec::<Address>::new(&w.env),).into_val(&w.env);
+    w.env.set_auths(&[]);
+    w.resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.signer_b,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "accept_guardian",
+                args: accept_args.clone(),
+                sub_invokes: &[],
+            },
+        }])
+        .accept_guardian(&Vec::new(&w.env));
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(
+            &w.env,
+            &w.signer_b,
+            &w.resolver_id,
+            "accept_guardian",
+            accept_args,
+            vec![],
+        )]
+    );
+    assert_eq!(w.resolver.guardian(), new_guardian);
+
+    let unrevealed = w.create_market(MARKET_CLOSE, 5_000);
+    w.set_time(MARKET_CLOSE + 3 * 86_400 + 1);
+    let args: Vec<Val> = (unrevealed, resolver::GuardianReason::UnrevealedSpec).into_val(&w.env);
+    w.env.set_auths(&[]);
+    let result = w
+        .resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.admin,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "guardian_void_market",
+                args: args.clone(),
+                sub_invokes: &[],
+            },
+        }])
+        .try_guardian_void_market(&unrevealed, &resolver::GuardianReason::UnrevealedSpec);
+    assert!(result.is_err(), "the admin is no longer the guardian");
+
+    w.env.set_auths(&[]);
+    w.resolver
+        .mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &w.signer_b,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &w.resolver_id,
+                fn_name: "guardian_void_market",
+                args: args.clone(),
+                sub_invokes: &[],
+            },
+        }])
+        .guardian_void_market(&unrevealed, &resolver::GuardianReason::UnrevealedSpec);
+    assert_eq!(
+        w.env.auths(),
+        vec![invocation(
+            &w.env,
+            &w.signer_b,
+            &w.resolver_id,
+            "guardian_void_market",
+            args,
+            vec![],
+        )]
+    );
+    assert_eq!(
+        w.core.get_market(&unrevealed).status,
+        market_core::MarketStatus::Void
+    );
+}
+
+#[test]
 fn auth_resolver_resolve_price_is_permissionless_and_resolves_core() {
     let w = World::new();
     w.set_oracle_price(MARKET_CLOSE, 2_100);
@@ -1793,6 +1898,16 @@ fn prepare_row(w: &World, contract: &str, function: &str, signer: &Address) {
                 address,
                 "propose_admin",
                 (signer.clone(),).into_val(&w.env),
+            );
+        }
+        ("resolver", "accept_guardian") => {
+            // #344: the proposed guardian accepts its own appointment.
+            setup_call(
+                w,
+                &w.admin,
+                &w.resolver_id,
+                "propose_guardian",
+                (resolver::GuardianRef::Address(signer.clone()),).into_val(&w.env),
             );
         }
         ("market-core", "accept_resolver") => {
