@@ -179,9 +179,10 @@ impl Core {
 #[test]
 fn model_trace_wiring_callback_reenters() {
     let w = Core::new();
-    let resolver_id = w
-        .env
-        .register(resolver::WASM, (w.admin.clone(), w.id.clone()));
+    let resolver_id = w.env.register(
+        resolver::WASM,
+        (w.admin.clone(), w.id.clone(), w.admin.clone()),
+    );
     // An honest, correctly configured resolver, proposed by the core's admin.
     w.propose_resolver(&resolver_id);
     assert_eq!(

@@ -58,7 +58,7 @@ fn setup() -> Fx {
     env.register_at(
         &resolver_id,
         resolver::Resolver,
-        (admin.clone(), core_id.clone()),
+        (admin.clone(), core_id.clone(), admin.clone()),
     );
     let core = market_core::Client::new(&env, &core_id);
     let resolver = resolver::ResolverClient::new(&env, &resolver_id);

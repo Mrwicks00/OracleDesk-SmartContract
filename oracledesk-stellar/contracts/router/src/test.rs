@@ -91,7 +91,7 @@ fn fixture() -> Fixture {
     env.register_at(
         &resolver_id,
         resolver::WASM,
-        (admin.clone(), market_core_id.clone()),
+        (admin.clone(), market_core_id.clone(), admin.clone()),
     );
 
     let router_id = env.register(

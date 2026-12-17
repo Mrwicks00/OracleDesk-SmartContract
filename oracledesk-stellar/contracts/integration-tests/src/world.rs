@@ -160,7 +160,7 @@ impl World {
         env.register_at(
             &resolver_id,
             resolver::WASM,
-            resolver::Args::__constructor(&admin, &core_id),
+            resolver::Args::__constructor(&admin, &core_id, &admin),
         );
         let policy = treasury::CreationPolicy {
             max_seed: 200 * USDC,

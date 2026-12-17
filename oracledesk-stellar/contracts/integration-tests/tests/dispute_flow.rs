@@ -101,7 +101,11 @@ impl World {
                 10_000u32,
             ),
         );
-        env.register_at(&resolver, resolver::WASM, (admin.clone(), core.clone()));
+        env.register_at(
+            &resolver,
+            resolver::WASM,
+            (admin.clone(), core.clone(), admin.clone()),
+        );
 
         // The commitment: sha256(domain || XDR(envelope)), as the resolver computes it.
         let spec = resolver::ResolutionSpecV2 {
