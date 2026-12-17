@@ -1,14 +1,26 @@
 /**
  * Our own strategies, run unmodified through the simulator:
  * `OracleDeskTrader` wraps `decideTrade` (or any function with its shape)
- * and `OracleDeskMaker` wraps `decideMarketProposal`, both acting through a
+ * and, when given `exit`, the exit policy of core/exit.ts (#342);
+ * `OracleDeskMaker` wraps `decideMarketProposal`, both acting through a
  * simulated treasury. N clones are N traders with their own treasuries and
  * the same `signalGroup`, so they see identical signals.
  */
 import { BPS, calcBuy } from "../../core/fpmm.js";
+import {
+  basisAfterBuy,
+  basisAfterSell,
+  evaluateExit,
+  sizeExit,
+  type ExitParams,
+  type ExitSizingParams,
+  type PositionBasis,
+  type TreasuryPricePolicy,
+} from "../../core/exit.js";
 import { inventoryOf } from "../../core/inventory.js";
 import { decideMarketProposal, decideTrade, type MarketState, type TraderDecision } from "../../core/strategy.js";
 import type { Rng } from "../rng.js";
+import type { Outcome, Position } from "../market.js";
 import type { AgentContext, Observation, Order, SimAgent } from "../types.js";
 
 export type TradeStrategy = (
@@ -29,9 +41,28 @@ export interface OracleDeskTraderOptions {
   slippageBps: number | null;
   maxImpactBps?: number;
   strategy?: TradeStrategy;
+  /** Exit policy (#342); without it every position is held to resolution. */
+  exit?: OracleDeskExitOptions;
 }
 
+export interface OracleDeskExitOptions {
+  params: ExitParams;
+  policy: TreasuryPricePolicy;
+  sizing: ExitSizingParams;
+  uncertaintyBps: bigint;
+  voidBps?: bigint;
+}
+
+type Basis = PositionBasis & { preCloseBase?: bigint };
+
 export class OracleDeskTrader implements SimAgent {
+  /** Average-cost basis per held side, from observed fills (key `<market>:<outcome>`). */
+  private readonly basis = new Map<string, Basis>();
+  private readonly lastExitAt = new Map<number, bigint>();
+  /** Orders sent last step, reconciled against the positions observed now. */
+  private pending = new Map<number, { kind: "buy" | "sell"; outcome: Outcome; collateral: bigint; t: bigint }>();
+  private lastPositions: Readonly<Record<number, Position>> = {};
+
   constructor(
     readonly id: string,
     readonly treasury: string,
@@ -43,11 +74,93 @@ export class OracleDeskTrader implements SimAgent {
     return this.treasury;
   }
 
+  /** Books last step's fills: a position that moved is the order that filled. */
+  private reconcile(obs: Observation): void {
+    for (const [id, p] of this.pending) {
+      const side = p.outcome === "Yes" ? "yes" : "no";
+      const delta = (obs.positions[id]?.[side] ?? 0n) - (this.lastPositions[id]?.[side] ?? 0n);
+      const key = `${id}:${p.outcome}`;
+      if (p.kind === "buy" && delta > 0n) {
+        const b = this.basis.get(key);
+        this.basis.set(key, { ...b, ...basisAfterBuy(b, delta, p.collateral) });
+      } else if (p.kind === "sell" && delta < 0n) {
+        const b = this.basis.get(key);
+        if (b) this.basis.set(key, { ...basisAfterSell(b, -delta), ...(b.preCloseBase !== undefined ? { preCloseBase: b.preCloseBase } : {}) });
+        this.lastExitAt.set(id, p.t);
+      }
+    }
+    this.pending = new Map();
+    const open = new Set(obs.markets.map((m) => m.id));
+    for (const key of this.basis.keys()) if (!open.has(Number(key.split(":")[0]))) this.basis.delete(key);
+  }
+
+  /** Exit orders for held positions, before any entry (#342). */
+  private exits(obs: Observation, fairOf: (id: number) => number, exited: Set<number>): Order[] {
+    const x = this.o.exit!;
+    const orders: Order[] = [];
+    for (const m of obs.markets) {
+      const pos = obs.positions[m.id];
+      if (!pos) continue;
+      for (const outcome of ["Yes", "No"] as const) {
+        const held = outcome === "Yes" ? pos.yes : pos.no;
+        const key = `${m.id}:${outcome}`;
+        const b = this.basis.get(key);
+        if (held <= 0n || !b || exited.has(m.id)) continue;
+        const shares = b.sharesBought < held ? b.sharesBought : held;
+        if (shares <= 0n) continue;
+        if (b.preCloseBase === undefined && x.params.preCloseSecs > 0n && m.closeTime - obs.t <= x.params.preCloseSecs) {
+          b.preCloseBase = shares;
+        }
+        const last = this.lastExitAt.get(m.id);
+        const view = {
+          outcome,
+          shares,
+          costBasis: (b.collateralSpent * shares) / b.sharesBought,
+          pool: { reserveYes: m.reserveYes, reserveNo: m.reserveNo, feeBps: m.feeBps, setsMinted: 0n },
+          fairBps: BigInt(fairOf(m.id)),
+          uncertaintyBps: x.uncertaintyBps,
+          ...(x.voidBps !== undefined ? { voidBps: x.voidBps } : {}),
+          closeTime: m.closeTime,
+          now: obs.t,
+          ...(last !== undefined ? { lastExitAt: last } : {}),
+          ...(b.preCloseBase !== undefined ? { preCloseBaseShares: b.preCloseBase } : {}),
+        };
+        const decision = evaluateExit(view, x.params);
+        if (decision.kind === "hold") continue;
+        const sized = sizeExit(view, decision.sharesToSell, x.policy, x.sizing);
+        if (sized.kind === "hold") continue;
+        exited.add(m.id);
+        this.pending.set(m.id, { kind: "sell", outcome, collateral: sized.sized.collateralOut, t: obs.t });
+        orders.push({
+          kind: "sell",
+          marketId: m.id,
+          outcome,
+          collateralOut: sized.sized.collateralOut,
+          maxSharesIn: sized.sized.maxSharesIn,
+        });
+      }
+    }
+    return orders;
+  }
+
   act(obs: Observation): Order[] {
     const strategy = this.o.strategy ?? decideTrade;
     const orders: Order[] = [];
+    this.reconcile(obs);
+    const fairs = new Map<number, number>();
+    const fairOf = (id: number) => {
+      let f = fairs.get(id);
+      if (f === undefined) fairs.set(id, (f = this.ctx.signal(this.o.signalGroup, id, obs.t, this.o.signalNoiseBps)));
+      return f;
+    };
+    const exited = new Set<number>();
+    if (this.o.exit) orders.push(...this.exits(obs, fairOf, exited));
+    const cooldown = this.o.exit?.params.cooldownSecs ?? 0n;
     for (const m of obs.markets) {
-      const fair = this.ctx.signal(this.o.signalGroup, m.id, obs.t, this.o.signalNoiseBps);
+      if (exited.has(m.id)) continue;
+      const last = this.lastExitAt.get(m.id);
+      if (this.o.exit && last !== undefined && obs.t - last < cooldown) continue;
+      const fair = fairOf(m.id);
       const state: MarketState = {
         marketId: m.id,
         question: `sim market ${m.id}`,
@@ -88,7 +201,9 @@ export class OracleDeskTrader implements SimAgent {
         minSharesOut,
         meta: { fairValueBps: fair, side: yes ? 1 : -1 },
       });
+      this.pending.set(m.id, { kind: "buy", outcome: decision.outcome, collateral: size, t: obs.t });
     }
+    this.lastPositions = obs.positions;
     return orders;
   }
 }

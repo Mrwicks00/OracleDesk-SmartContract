@@ -413,3 +413,21 @@ test("volatility estimator defaults", async () => {
     },
   );
 });
+
+test("the exit policy (#342) is off by default and its thresholds are validated", async () => {
+  const off = parseTunables({}).trading.exit;
+  assert.equal(off.enabled, false);
+  assert.equal(off.takeProfitBps, 3_000);
+  assert.equal(off.preCloseKeepBps, 5_000);
+  assert.equal(off.minExitStroops, 10_000_000n);
+  const on = parseTunables({ EXIT_ENABLED: "1", EXIT_TAKE_PROFIT_BPS: "15000", EXIT_COOLDOWN_SECS: "0" }).trading.exit;
+  assert.equal(on.enabled, true);
+  assert.equal(on.takeProfitBps, 15_000);
+  assert.equal(on.cooldownSecs, 0);
+  const issues = await issuesOf(
+    load({ EXIT_ENABLED: "yes", EXIT_STOP_LOSS_BPS: "10001", EXIT_PRECLOSE_KEEP_BPS: "-1", EXIT_MIN_STROOPS: "0" }).run(),
+  );
+  for (const name of ["EXIT_ENABLED", "EXIT_STOP_LOSS_BPS", "EXIT_PRECLOSE_KEEP_BPS", "EXIT_MIN_STROOPS"]) {
+    assert.ok(issues.some((i) => i.startsWith(`${name}:`)), `${name} missing from ${issues.join(" | ")}`);
+  }
+});

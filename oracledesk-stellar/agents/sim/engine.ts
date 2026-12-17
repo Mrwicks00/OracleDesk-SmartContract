@@ -11,7 +11,7 @@
 import { calcSell } from "../core/fpmm.js";
 import { InformedTrader } from "./agents/informed.js";
 import { NoiseTrader } from "./agents/noise.js";
-import { OracleDeskInventoryManager, OracleDeskMaker, OracleDeskTrader } from "./agents/oracledesk.js";
+import { OracleDeskInventoryManager, OracleDeskMaker, OracleDeskTrader, type OracleDeskExitOptions } from "./agents/oracledesk.js";
 import { Sandwicher } from "./agents/sandwicher.js";
 import { InvariantError, Ledger, SimContractError, SimMarketCore, sortedHolders, type MarketData, type Outcome } from "./market.js";
 import { LatentProcess, type OutcomeConfig, type Resolution } from "./outcomes.js";
@@ -41,6 +41,8 @@ export type AgentConfig =
       edgeScaleBps?: number;
       slippageBps?: number | null;
       maxImpactBps?: number;
+      /** #342 exit policy; positions are held to resolution when absent or disabled. */
+      exit?: ExitPolicyConfig;
     }
   | {
       type: "oracledesk-maker";
@@ -56,6 +58,31 @@ export type AgentConfig =
       closeInSteps: number;
     }
   | { type: "oracledesk-inventory"; id: string; count?: number; treasury: TreasuryConfig; maxDeltaBps: number; targetDeltaBps?: number };
+
+/**
+ * Sim settings of the trader's exit policy (core/exit.ts). Times are in
+ * steps; `minSellPriceBps` / `maxImpactBps` / `maxSlippageBps` stand in for
+ * the treasury `PricePolicy` (SimTreasury does not enforce it, so the exit
+ * sizer's own clamp is the binding constraint, as on-chain).
+ */
+export interface ExitPolicyConfig {
+  enabled: boolean;
+  takeProfitBps: number;
+  stopLossBps: number;
+  reversalBps: number;
+  preCloseSteps: number;
+  preCloseKeepBps: number;
+  hysteresisBps: number;
+  cooldownSteps: number;
+  uncertaintyBps: number;
+  minSellPriceBps: number;
+  maxImpactBps: number;
+  maxSlippageBps: number;
+  impactMarginBps: number;
+  slippageBps: number;
+  limitToleranceBps: number;
+  minExit: Amount;
+}
 
 export interface TreasuryConfig {
   balance: Amount;
@@ -118,7 +145,14 @@ export interface RunResult {
   sinks: { protocol: bigint; network: bigint };
   lpLoss: bigint;
   hedgeCost: bigint;
+  /** Largest per-treasury drawdown (see `drawdown`). */
   maxDrawdown: bigint;
+  /**
+   * Per treasury account: largest peak-to-trough fall of its equity
+   * (collateral + positions marked at the pool's mid price), sampled after
+   * every step's settlement.
+   */
+  drawdown: Record<string, bigint>;
 }
 
 const LP = "lp";
@@ -171,6 +205,8 @@ class World {
   private readonly overshoot: number[] = [];
   private fills = 0;
   private txCosts = 0n;
+  private readonly equityPeak = new Map<string, bigint>();
+  private readonly drawdown = new Map<string, bigint>();
   private t = 0n;
   private readonly stepSeconds: bigint;
 
@@ -267,6 +303,7 @@ class World {
               edgeScaleBps: a.edgeScaleBps,
               slippageBps: a.slippageBps === undefined ? 50 : a.slippageBps,
               maxImpactBps: a.maxImpactBps,
+              exit: a.exit && a.exit.enabled ? this.exitOptions(a.exit) : undefined,
             });
             this.treasuryOf.set(id, tr);
             break;
@@ -298,6 +335,32 @@ class World {
       }
     }
     this.agents.sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  }
+
+  private exitOptions(x: ExitPolicyConfig): OracleDeskExitOptions {
+    const secs = (steps: number) => BigInt(steps) * this.stepSeconds;
+    const b = (v: number) => BigInt(v);
+    return {
+      params: {
+        takeProfitBps: b(x.takeProfitBps),
+        stopLossBps: b(x.stopLossBps),
+        reversalBps: b(x.reversalBps),
+        preCloseSecs: secs(x.preCloseSteps),
+        preCloseKeepFraction: b(x.preCloseKeepBps),
+        hysteresisBps: b(x.hysteresisBps),
+        cooldownSecs: secs(x.cooldownSteps),
+      },
+      policy: { minSellPriceBps: b(x.minSellPriceBps), maxImpactBps: b(x.maxImpactBps), maxSlippageBps: b(x.maxSlippageBps) },
+      sizing: {
+        impactMarginBps: b(x.impactMarginBps),
+        slippageBps: b(x.slippageBps),
+        limitToleranceBps: b(x.limitToleranceBps),
+        minExitStroops: bi(x.minExit),
+        deadlineSecs: this.stepSeconds,
+      },
+      uncertaintyBps: b(x.uncertaintyBps),
+      voidBps: BigInt(Math.round((this.config.outcome.voidRate ?? 0) * 10_000)),
+    };
   }
 
   private seedInitialMarkets() {
@@ -473,12 +536,33 @@ class World {
       this.core.checkLedger();
       this.recordPrices();
       this.closeDue();
+      this.recordEquity();
     }
     // Fast-forward past every remaining close and settle.
     for (const m of this.core.markets) if (m.closeTime > this.t) this.t = m.closeTime;
     this.closeDue();
+    this.recordEquity();
     this.assertConservation();
     return this.result();
+  }
+
+  /** Marks every treasury at the pool mid price and updates its drawdown. */
+  private recordEquity() {
+    for (const account of this.treasuries.keys()) {
+      let equity = this.ledger.balance(account);
+      for (const m of this.core.markets) {
+        if (m.status !== "Open") continue;
+        const p = m.positions[account];
+        if (!p || (p.yes === 0n && p.no === 0n)) continue;
+        const yes = this.core.priceYes(m.id);
+        equity += (p.yes * yes + p.no * (10_000n - yes)) / 10_000n;
+      }
+      const peak = this.equityPeak.get(account) ?? this.initial.get(account) ?? equity;
+      const top = equity > peak ? equity : peak;
+      this.equityPeak.set(account, top);
+      const dd = top - equity;
+      if (dd > (this.drawdown.get(account) ?? 0n)) this.drawdown.set(account, dd);
+    }
   }
 
   private assertConservation() {
@@ -523,6 +607,9 @@ class World {
         meanAbsMispricingBps: mis && mis.n ? mis.sum / mis.n : 0,
       };
     });
+    const drawdown: Record<string, bigint> = {};
+    for (const account of [...this.treasuries.keys()].sort()) drawdown[account] = this.drawdown.get(account) ?? 0n;
+    const maxDrawdown = Object.values(drawdown).reduce((a, b) => (b > a ? b : a), 0n);
     return {
       name: this.config.name,
       seed: this.seed.toString(),
@@ -538,7 +625,8 @@ class World {
       sinks: { protocol: this.ledger.balance(PROTOCOL), network: this.ledger.balance(NETWORK) },
       lpLoss: markets.reduce((a, m) => a + (m.lpPnl < 0n ? -m.lpPnl : 0n), 0n),
       hedgeCost: 0n,
-      maxDrawdown: 0n,
+      maxDrawdown,
+      drawdown,
     };
   }
 }
