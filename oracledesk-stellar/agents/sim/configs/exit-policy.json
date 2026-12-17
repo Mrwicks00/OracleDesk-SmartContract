@@ -1,0 +1,114 @@
+{
+  "name": "exit-policy",
+  "steps": 300,
+  "stepSeconds": 600,
+  "feeBps": 100,
+  "protocolShareBps": 10000,
+  "markets": {
+    "initial": 5,
+    "seed": "10000000000",
+    "closeInSteps": 288,
+    "lpPriceNoiseBps": 800
+  },
+  "outcome": {
+    "kind": "drift",
+    "p0": {
+      "min": 0.2,
+      "max": 0.8
+    },
+    "sigma": 0.02,
+    "voidRate": 0.05
+  },
+  "policy": "sandwich",
+  "agents": [
+    {
+      "type": "noise",
+      "id": "noise",
+      "count": 10,
+      "balance": "100000000000",
+      "activity": 0.2,
+      "minTrade": "10000000",
+      "maxTrade": "200000000",
+      "sellProb": 0.3
+    },
+    {
+      "type": "informed",
+      "id": "informed",
+      "count": 2,
+      "balance": "50000000000",
+      "activity": 0.3,
+      "noiseBps": 200,
+      "minEdgeBps": 400,
+      "tradeSize": "300000000",
+      "slippageBps": 100
+    },
+    {
+      "type": "sandwicher",
+      "id": "mev",
+      "balance": "100000000000",
+      "minVictim": "300000000",
+      "frontSize": "1000000000",
+      "aggression": 0.7
+    },
+    {
+      "type": "oracledesk-trader",
+      "id": "od",
+      "signalNoiseBps": 300,
+      "minEdgeBps": 300,
+      "tradeSize": "500000000",
+      "sizing": "edge",
+      "edgeScaleBps": 1500,
+      "slippageBps": 50,
+      "treasury": {
+        "balance": "100000000000",
+        "maxTrade": "1000000000",
+        "maxMarket": "5000000000",
+        "maxDaily": "20000000000"
+      },
+      "exit": "$exit"
+    }
+  ],
+  "sweep": {
+    "param": "exit",
+    "paired": true,
+    "labels": ["hold", "exit"],
+    "values": [
+      {
+        "enabled": false,
+        "takeProfitBps": 3000,
+        "stopLossBps": 2500,
+        "reversalBps": 300,
+        "preCloseSteps": 6,
+        "preCloseKeepBps": 5000,
+        "hysteresisBps": 500,
+        "cooldownSteps": 3,
+        "uncertaintyBps": 300,
+        "minSellPriceBps": 500,
+        "maxImpactBps": 500,
+        "maxSlippageBps": 200,
+        "impactMarginBps": 50,
+        "slippageBps": 50,
+        "limitToleranceBps": 0,
+        "minExit": "10000000"
+      },
+      {
+        "enabled": true,
+        "takeProfitBps": 3000,
+        "stopLossBps": 2500,
+        "reversalBps": 300,
+        "preCloseSteps": 6,
+        "preCloseKeepBps": 5000,
+        "hysteresisBps": 500,
+        "cooldownSteps": 3,
+        "uncertaintyBps": 300,
+        "minSellPriceBps": 500,
+        "maxImpactBps": 500,
+        "maxSlippageBps": 200,
+        "impactMarginBps": 50,
+        "slippageBps": 50,
+        "limitToleranceBps": 0,
+        "minExit": "10000000"
+      }
+    ]
+  }
+}

@@ -32,6 +32,8 @@ export interface RunMetrics {
   lpLoss: number;
   hedgeCost: number;
   maxDrawdown: number;
+  /** Per treasury account: largest peak-to-trough equity fall in USDC (positions marked at mid). */
+  drawdown: Record<string, number>;
   capBindings: Record<string, Record<string, number>>;
   capBindingRate: Record<string, number>;
   peakDailyUtil: Record<string, number>;
@@ -44,6 +46,13 @@ export interface RunMetrics {
 
 function mean(xs: number[]): number {
   return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : NaN;
+}
+
+/** Sample standard deviation (n − 1). */
+export function stdev(xs: number[]): number {
+  if (xs.length < 2) return NaN;
+  const m = mean(xs);
+  return Math.sqrt(xs.reduce((a, x) => a + (x - m) ** 2, 0) / (xs.length - 1));
 }
 
 /** Nearest-rank quantile on a sorted copy. */
@@ -88,6 +97,7 @@ export function runMetrics(r: RunResult): RunMetrics {
     lpLoss: usdc(r.lpLoss),
     hedgeCost: usdc(r.hedgeCost),
     maxDrawdown: usdc(r.maxDrawdown),
+    drawdown: Object.fromEntries(Object.entries(r.drawdown).map(([k, v]) => [k, usdc(v)])),
     capBindings,
     capBindingRate,
     peakDailyUtil,
@@ -119,8 +129,23 @@ export function stat(xs: number[], rng: Rng, resamples = 1_000): Stat {
   return { n: v.length, mean: mean(v), p5: quantile(v, 0.05), p95: quantile(v, 0.95), ci95: [quantile(means, 0.025), quantile(means, 0.975)] };
 }
 
+/**
+ * Risk of one treasury account across runs: the spread of its per-run PnL,
+ * its per-run maximum drawdown, and a Sharpe-like ratio (mean / stdev of the
+ * per-run PnL; no risk-free rate, not annualised).
+ */
+export interface RiskStat {
+  pnlStdev: number;
+  sharpeLike: number;
+  maxDrawdown: Stat;
+  /** Largest per-run maximum drawdown seen. */
+  worstDrawdown: number;
+}
+
 export interface Aggregate {
   pnl: Record<string, Stat>;
+  /** Treasury accounts only (they are the ones with a drawdown series). */
+  risk: Record<string, RiskStat>;
   lpPnl: Record<string, Stat>;
   /** Mean PnL per clone, summed over an agent family (e.g. all "od-*" treasuries). */
   feesSwept: Stat;
@@ -153,8 +178,21 @@ export function aggregate(runs: RunMetrics[], seed: bigint): Aggregate {
   }
   const reverts: Record<string, number> = {};
   for (const r of runs) for (const [k, v] of Object.entries(r.reverts)) reverts[k] = (reverts[k] ?? 0) + v;
+  const risk: Record<string, RiskStat> = {};
+  for (const k of [...new Set(runs.flatMap((r) => Object.keys(r.drawdown)))].sort()) {
+    const pnl = runs.map((r) => r.pnl[k] ?? 0);
+    const dd = runs.map((r) => r.drawdown[k] ?? 0);
+    const sd = stdev(pnl);
+    risk[k] = {
+      pnlStdev: sd,
+      sharpeLike: sd > 0 ? mean(pnl) / sd : NaN,
+      maxDrawdown: stat(dd, rng.fork(`dd:${k}`)),
+      worstDrawdown: Math.max(...dd),
+    };
+  }
   return {
     pnl: keyed(runs, (r) => r.pnl, rng.fork("pnl")),
+    risk,
     lpPnl: keyed(runs, (r) => r.lpPnl, rng.fork("lp")),
     feesSwept: s("fees", (r) => r.feesSwept),
     voidDust: s("dust", (r) => r.voidDust),
@@ -174,8 +212,20 @@ export function aggregate(runs: RunMetrics[], seed: bigint): Aggregate {
 // ─── experiments ────────────────────────────────────────────────────────────
 
 export interface ExperimentConfig extends SimConfig {
-  /** Runs the experiment once per value, substituting `"$<param>"` strings. */
-  sweep?: { param: string; values: unknown[] };
+  /**
+   * Runs the experiment once per value, substituting `"$<param>"` strings.
+   * With `paired`, every value reuses the same run seeds (common random
+   * numbers), so the points differ only by the swept parameter and the
+   * report adds per-run paired differences against the first value.
+   */
+  sweep?: { param: string; values: unknown[]; paired?: boolean; /** Display names of the values, in order. */ labels?: string[] };
+}
+
+/** Per-run difference of one account's metrics: point minus the first point of a paired sweep. */
+export interface PairedDiff {
+  account: string;
+  pnl: Stat;
+  maxDrawdown: Stat;
 }
 
 export interface ExperimentResult {
@@ -183,7 +233,7 @@ export interface ExperimentResult {
   seed: string;
   runs: number;
   config: ExperimentConfig;
-  points: { value: unknown; aggregate: Aggregate; runs: RunMetrics[] }[];
+  points: { value: unknown; aggregate: Aggregate; runs: RunMetrics[]; paired?: PairedDiff[] }[];
 }
 
 /** Replaces every `"$param"` string in `cfg` with `value`. */
@@ -202,11 +252,28 @@ export function runSeed(seed: bigint, i: number): bigint {
 export function runExperiment(config: ExperimentConfig, seed: bigint, runs: number): ExperimentResult {
   const { sweep, ...base } = config;
   const values = sweep ? sweep.values : [null];
-  const points = values.map((value, vi) => {
+  const points: ExperimentResult["points"] = values.map((value, vi) => {
     const cfg = sweep ? substitute(base as SimConfig, sweep.param, value) : (base as SimConfig);
-    const metrics = Array.from({ length: runs }, (_, i) => runMetrics(runSimulation(cfg, runSeed(seed + BigInt(vi) * 1_000_003n, i))));
+    const pointSeed = sweep?.paired ? seed : seed + BigInt(vi) * 1_000_003n;
+    const metrics = Array.from({ length: runs }, (_, i) => runMetrics(runSimulation(cfg, runSeed(pointSeed, i))));
     return { value, aggregate: aggregate(metrics, seed + BigInt(vi)), runs: metrics };
   });
+  if (sweep?.paired) {
+    const first = points[0]!;
+    points.forEach((p, vi) => {
+      if (vi === 0) return;
+      const rng = new Rng(seed + BigInt(vi)).fork("paired");
+      const accounts = [...new Set(p.runs.flatMap((r) => Object.keys(r.drawdown)))].sort();
+      p.paired = accounts.map((account) => ({
+        account,
+        pnl: stat(p.runs.map((r, i) => (r.pnl[account] ?? 0) - (first.runs[i]!.pnl[account] ?? 0)), rng.fork(`pnl:${account}`)),
+        maxDrawdown: stat(
+          p.runs.map((r, i) => (r.drawdown[account] ?? 0) - (first.runs[i]!.drawdown[account] ?? 0)),
+          rng.fork(`dd:${account}`),
+        ),
+      }));
+    });
+  }
   return { name: config.name, seed: seed.toString(), runs, config, points };
 }
 
@@ -218,20 +285,34 @@ export function toJson(value: unknown): string {
 const f = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : "–");
 const ci = (s: Stat, d = 2) => `${f(s.mean, d)} [${f(s.ci95[0], d)}, ${f(s.ci95[1], d)}]`;
 
+function label(res: ExperimentResult, i: number): string {
+  return res.config.sweep?.labels?.[i] ?? JSON.stringify(res.points[i]!.value);
+}
+
 export function toMarkdown(res: ExperimentResult): string {
   const sweep = res.config.sweep;
   const lines: string[] = [
     `# Simulation: ${res.name}`,
     "",
-    `Seed ${res.seed}, ${res.runs} runs per point${sweep ? `, sweeping \`${sweep.param}\` over ${JSON.stringify(sweep.values)}` : ""}.`,
+    `Seed ${res.seed}, ${res.runs} runs per point${sweep ? `, sweeping \`${sweep.param}\` over ${sweep.labels ? sweep.labels.join(", ") : JSON.stringify(sweep.values)}${sweep.paired ? " (paired: every point uses the same run seeds)" : ""}` : ""}.`,
     "Values are means with bootstrap 95% CIs of the mean in brackets; PnL in USDC.",
     "",
   ];
-  for (const p of res.points) {
+  for (const [i, p] of res.points.entries()) {
     const a = p.aggregate;
-    if (sweep) lines.push(`## ${sweep.param} = ${JSON.stringify(p.value)}`, "");
+    if (sweep) lines.push(`## ${sweep.param} = ${label(res, i)}`, "");
     lines.push("| account | mean PnL [95% CI] | p5 | p95 |", "|---|---|---|---|");
     for (const [k, s] of Object.entries(a.pnl)) lines.push(`| ${k} | ${ci(s)} | ${f(s.p5)} | ${f(s.p95)} |`);
+    if (Object.keys(a.risk).length) {
+      lines.push("", "| treasury | PnL stdev | Sharpe-like (mean/stdev) | max drawdown [95% CI] | worst drawdown |", "|---|---|---|---|---|");
+      for (const [k, r] of Object.entries(a.risk))
+        lines.push(`| ${k} | ${f(r.pnlStdev)} | ${f(r.sharpeLike, 3)} | ${ci(r.maxDrawdown)} | ${f(r.worstDrawdown)} |`);
+    }
+    if (p.paired?.length) {
+      lines.push("", `Paired per-run difference vs ${sweep?.param} = ${label(res, 0)} (same seeds):`, "");
+      lines.push("| treasury | Δ PnL [95% CI] | Δ max drawdown [95% CI] |", "|---|---|---|");
+      for (const d of p.paired) lines.push(`| ${d.account} | ${ci(d.pnl)} | ${ci(d.maxDrawdown)} |`);
+    }
     lines.push("", "| metric | value |", "|---|---|");
     for (const [k, s] of Object.entries(a.lpPnl)) lines.push(`| LP PnL (${k}) | ${ci(s)} |`);
     lines.push(

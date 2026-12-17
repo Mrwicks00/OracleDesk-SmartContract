@@ -47,6 +47,23 @@ test("same seed and config produce byte-identical results JSON", () => {
   assert.notEqual(toJson(runExperiment(cfg, 10n, 2)), first, "a different seed changes the results");
 });
 
+test("exit-policy config is deterministic per seed", () => {
+  const cfg = loadConfig("exit-policy");
+  const first = toJson(runExperiment(cfg, 5n, 3));
+  assert.equal(toJson(runExperiment(cfg, 5n, 3)), first);
+  assert.notEqual(toJson(runExperiment(cfg, 6n, 3)), first, "a different seed changes the results");
+  const res = runExperiment(cfg, 5n, 3);
+  const [hold, exit] = res.points;
+  // Paired: hold and exit replay the same run seeds, so they differ only by the policy.
+  assert.deepEqual(exit!.runs.map((r) => r.seed), hold!.runs.map((r) => r.seed));
+  assert.ok(
+    exit!.runs.some((r, i) => r.pnl["treasury:od"] !== hold!.runs[i]!.pnl["treasury:od"]),
+    "the exit policy changes the trader's result on some seed",
+  );
+  assert.equal(exit!.paired?.[0]?.account, "treasury:od");
+  assert.ok(Number.isFinite(exit!.aggregate.risk["treasury:od"]!.pnlStdev));
+});
+
 test("invariants hold over 10k random steps with all agent types", () => {
   const cfg: SimConfig = {
     ...loadConfig("mixed"),
