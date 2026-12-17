@@ -230,6 +230,79 @@ def settle_upper(kind: str, yes: int, no: int) -> int:
     return settle_value(kind, yes, no)
 
 
+# ---------------------------------------------------------------------------
+# Settlement ledger: mirror of math.rs `SettleLedger` and the functions
+# `redeem`, `claim_pool_remainder` and `finalize_market` delegate to
+# (issue #276). Used by fpmm_bounds.py for the void per-party transfers
+# (docs/fpmm-economics.md §5.1). Rust's checked i128 arithmetic cannot
+# overflow on these small model values, so only the explicit error branches
+# are mirrored.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SettleLedger:
+    sets_minted: int
+    outstanding_yes: int
+    outstanding_no: int
+    reserve_yes: int
+    reserve_no: int
+    paid_out: int = 0
+    fees_paid: int = 0
+    lp_fees: int = 0
+    lp_claimed: bool = False
+    tracked: bool = True
+
+
+def apply_redeem(l: SettleLedger, kind: str, yes: int, no: int) -> int:
+    """Mirror of math.rs::apply_redeem."""
+    if yes < 0 or no < 0:
+        raise MathError("invalid input")
+    payout = settle_value(kind, yes, no)
+    if l.tracked:
+        l.outstanding_yes -= yes
+        l.outstanding_no -= no
+        l.paid_out += payout
+    return payout
+
+
+def apply_pool_claim(l: SettleLedger, kind: str) -> int:
+    """Mirror of math.rs::apply_pool_claim: pool value plus LP fees; only the
+    pool value counts toward `paid_out`."""
+    if l.lp_claimed or l.lp_fees < 0:
+        raise MathError("invalid input")
+    pool_value = settle_value(kind, l.reserve_yes, l.reserve_no)
+    fees = l.lp_fees
+    if l.tracked:
+        l.paid_out += pool_value
+    l.fees_paid += fees
+    l.lp_fees = 0
+    l.reserve_yes = 0
+    l.reserve_no = 0
+    l.lp_claimed = True
+    return pool_value + fees
+
+
+def finalize_residual(l: SettleLedger, kind: str) -> tuple[int, int, int]:
+    """Mirror of math.rs::finalize_residual: (unclaimed_user, lp_claim, dust)."""
+    if not l.tracked:
+        raise MathError("invalid input")
+    unclaimed_user = settle_upper(kind, l.outstanding_yes, l.outstanding_no)
+    lp_claim = 0 if l.lp_claimed else settle_value(kind, l.reserve_yes, l.reserve_no)
+    dust = l.sets_minted - l.paid_out - unclaimed_user - lp_claim
+    if dust < 0:
+        raise MathError("overflow")
+    return unclaimed_user, lp_claim, dust
+
+
+def finalize_sweep(l: SettleLedger, residual: tuple[int, int, int], fees_accrued: int) -> int:
+    """Mirror of math.rs::finalize_sweep: everything finalize_market moves
+    out of the contract (dust + unclaimed + unclaimed pool value + both fee
+    legs)."""
+    unclaimed_user, lp_claim, dust = residual
+    return dust + unclaimed_user + lp_claim + fees_accrued + l.lp_fees
+
+
 def gross_for_shares(r_sold: int, r_other: int, shares_in: int, fee_bps: int) -> int:
     """Off-chain inverse of calc_sell: how many complete sets (`gross`) the
     pool must burn so that selling exactly `shares_in` shares balances the

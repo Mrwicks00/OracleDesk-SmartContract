@@ -16,8 +16,8 @@
 use crate::math::{
     apply_pool_claim, apply_redeem, batch_redeem_step, calc_buy, calc_sell, calc_sell_shares,
     finalize_residual, finalize_sweep, isqrt, mul_div_ceil, mul_div_floor, price_yes_bps,
-    seed_reserves, settle_upper, settle_value, SettleLedger, Settlement, BPS, MAX_PROB_BPS,
-    MAX_SETS, MIN_PROB_BPS,
+    seed_reserves, settle_upper, settle_value, split_fee, SettleLedger, Settlement, BPS,
+    MAX_PROB_BPS, MAX_SETS, MIN_PROB_BPS,
 };
 use kani::assume;
 
@@ -40,6 +40,21 @@ fn assume_reserve(r: i128) {
 /// wider domain (any fee `< BPS`) but the contract never passes one.
 fn assume_contract_fee(fee_bps: u32) {
     assume(fee_bps <= CONTRACT_MAX_FEE_BPS);
+}
+
+/// A trade fee handed to `accrue_fees`. `buy` accrues only after its
+/// `sets_minted + net <= MAX_SETS` check and `fee = ceil(in*f/BPS)` with
+/// `f <= MAX_FEE_BPS` is at most `net/9 + 1`; a `sell` fee is below
+/// `gross < r_other <= MAX_SETS`. So every accrued fee is in `[0, MAX_SETS]`.
+fn assume_fee_amount(fee: i128) {
+    assume(fee >= 0);
+    assume(fee <= MAX_SETS);
+}
+
+/// `protocol_share_bps` is checked `<= BPS` by `__constructor` and
+/// `set_protocol_fee_share_bps` and snapshotted into `FeeTerms`.
+fn assume_protocol_share(share_bps: u32) {
+    assume(share_bps as i128 <= BPS);
 }
 
 #[kani::proof]
@@ -359,7 +374,10 @@ fn proof_void_floor_superadditive() {
     let lhs = settle_value(Settlement::Void, a1, b1).unwrap()
         + settle_value(Settlement::Void, a2, b2).unwrap();
     let rhs = settle_upper(Settlement::Void, a1 + a2, b1 + b2).unwrap();
-    assert!(lhs <= rhs, "per-holder floors never exceed the aggregate floor");
+    assert!(
+        lhs <= rhs,
+        "per-holder floors never exceed the aggregate floor"
+    );
     assert!(rhs - lhs <= 1, "and give back at most one unit");
     kani::cover!(rhs - lhs == 1, "two odd claims lose one unit");
 }
@@ -678,7 +696,7 @@ fn proof_calc_sell_shares_k_monotone() {
     let fee_bps: u32 = kani::any();
     assume_reserve(r_sold);
     assume_reserve(r_other);
-    assume!(shares_in > 0 && shares_in <= MAX_SETS);
+    assume(shares_in > 0 && shares_in <= MAX_SETS);
     assume_contract_fee(fee_bps);
 
     if let Ok(q) = calc_sell_shares(r_sold, r_other, shares_in, fee_bps) {
@@ -701,7 +719,7 @@ fn proof_calc_sell_shares_le_calc_sell() {
     let fee_bps: u32 = kani::any();
     assume_reserve(r_sold);
     assume_reserve(r_other);
-    assume!(shares_in > 0 && shares_in <= MAX_SETS);
+    assume(shares_in > 0 && shares_in <= MAX_SETS);
     assume_contract_fee(fee_bps);
 
     if let Ok(q) = calc_sell_shares(r_sold, r_other, shares_in, fee_bps) {
@@ -715,4 +733,49 @@ fn proof_calc_sell_shares_le_calc_sell() {
             );
         }
     }
+}
+
+/// `split_fee` (issue #341, F1 in `docs/fpmm-economics.md` §3.5): the two
+/// legs add up to the fee exactly, both are within `[0, fee]`, the protocol
+/// leg is the ceiling of `fee*s/BPS` (so at least the exact share), and the
+/// LP leg is therefore `floor(fee*(BPS-s)/BPS)`: the LP's rounding loss per
+/// trade is in `[0, 1)` stroop.
+#[kani::proof]
+#[kani::unwind(1)]
+fn proof_split_fee_exact() {
+    let fee: i128 = kani::any();
+    let share_bps: u32 = kani::any();
+    assume_fee_amount(fee);
+    assume_protocol_share(share_bps);
+
+    let (protocol, lp) = split_fee(fee, share_bps).expect("in-domain split never fails");
+    let s = share_bps as i128;
+    assert!(protocol + lp == fee, "no rounding leakage");
+    assert!(lp >= 0 && lp <= fee);
+    assert!(protocol >= 0 && protocol <= fee);
+    // Products are at most 1e18 * 1e4, far inside i128.
+    let exact_protocol = fee * s; // protocol's exact share, times BPS
+    assert!(protocol * BPS >= exact_protocol, "protocol rounds up");
+    assert!(
+        protocol * BPS - exact_protocol < BPS,
+        "by less than one unit"
+    );
+    let exact_lp = fee * (BPS - s); // LP's exact share, times BPS
+    assert!(lp * BPS <= exact_lp, "LP never gets more than its share");
+    assert!(exact_lp - lp * BPS < BPS, "LP loses less than one stroop");
+    kani::cover!(
+        lp > 0 && lp * BPS < exact_lp,
+        "the LP absorbs a sub-unit of rounding"
+    );
+    kani::cover!(s == 0 && lp == fee, "share 0: everything to the LP");
+}
+
+/// Out-of-domain inputs are rejected, never split.
+#[kani::proof]
+#[kani::unwind(1)]
+fn proof_split_fee_rejects_invalid() {
+    let fee: i128 = kani::any();
+    let share_bps: u32 = kani::any();
+    assume(fee < 0 || share_bps as i128 > BPS);
+    assert!(split_fee(fee, share_bps).is_err());
 }
