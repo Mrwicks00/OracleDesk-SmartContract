@@ -21,16 +21,23 @@ one-to-one onto the Rust conformance tests below.
 ## What is modelled
 
 One market, in either mode, with these actors: `N` signers, a guardian
-(the resolver admin), an anonymous finalizer/expirer, the oracle, an optional
-admin bypass, and time.
+(a role of its own since #344, drawn from `Guardians`; the admin is a
+separate actor that never satisfies a guardian check), a veto committee, an
+anonymous finalizer/expirer/executor, the oracle, an optional admin bypass,
+traders moving open interest across the veto threshold, and time.
 
 | TLA+ action | Rust |
 |---|---|
-| `RegisterSigners` / `RegisterPrice` | `register_signer_spec` / `register_price_spec` (`assert_unconfigured`; price mode stays `Unconfigured`) |
+| `RegisterSigners` / `RegisterPrice` | `register_signer_spec` / `register_price_spec` (`assert_unconfigured`; price mode stays `Unconfigured`); #344: both snapshot the guardian (`MarketGuardian`) |
 | `Attest(s, o)` | `attest` → `record_attestation` (per-`(outcome, signer)` dedup, `now >= close_time`, first quorum proposes, Invalid quorum displaces a pending Yes/No) |
-| `Cancel` | `cancel_proposal(DisputeUpheld)` (inside the window, ≤ `MAX_CANCELS_PER_MARKET`, keeps counts) |
-| `Finalize` | `finalize_signers` (window elapsed, quorum still holds; Yes/No → `resolve`, Invalid → `void_market`) |
-| `GuardianVoid` | `guardian_void_market` with each `GuardianReason`'s on-chain precondition |
+| `Cancel(who)` | `cancel_proposal(DisputeUpheld)` immediate path: `who` is the market's guardian (`ActingGuardian`: the reveal snapshot, else the global guardian), no act pending, market below the veto threshold; inside the window, ≤ `MAX_CANCELS_PER_MARKET`, keeps counts |
+| `Finalize` | `finalize_signers` (window elapsed, quorum still holds, #344: no guardian act pending; Yes/No → `resolve`, Invalid → `void_market`) |
+| `GuardianVoid(who, r)` | `guardian_void_market` immediate path (as `Cancel(who)`) with each `GuardianReason`'s on-chain precondition (`VoidReason(r)`) |
+| `ScheduleAct(who, k, r)` | #344: the same entrypoints when a `VetoConfig` is set and `sets_minted >= threshold_sets` (`Delayed`): all checks pass, then `PendingGuardianAct` is stored (`GuardianActScheduled`) instead of acting; `seq` pins the targeted proposal |
+| `VetoAct` | #344: `veto_guardian_act` reaching the veto committee's threshold deletes the act (`GuardianActVetoed`) |
+| `ExecuteAct` | #344: `execute_guardian_act` after `Delay`: re-checks the reason (same proposal for cancel/`DisputeUpheld`, window judged at scheduling; grace and feed judged now), then performs or drops the act |
+| `RotateGuardian` | #344: `propose_guardian` (admin) + `accept_guardian` (new guardian); markets keep their reveal snapshot |
+| `OIChange` | #344: trading before close moves `sets_minted` across the veto threshold (`large`) |
 | `ResolvePrice(o)`, `OracleFlip` | `resolve_price`; the oracle's outcome and availability are environment non-determinism |
 | `Expire` | `expire_market` (deadline; settles from a usable price; refuses while a quorum-backed proposal exists; otherwise voids) |
 | `AdminBypass` | market-core admin installs another resolver (`propose_resolver`/`accept_resolver`) which resolves; this resolver never sees it |
@@ -77,6 +84,11 @@ the thresholds; symmetry over signers is used for the safety configs.
 | `Liveness` | `<>(status ∈ {Yes, No})` under fairness | temporal |
 | `NoStrandedQuorum` | witness: quorum exists but no proposal | invariant (expected to fail) |
 | `NoInvalidDisplacement` | witness: Invalid never displaces Yes/No | action property (expected to fail) |
+| `AdminNeverActsAsGuardian` | #344: no guardian act is ever signed by the admin | invariant |
+| `MarketGuardianStable` | #344: a market's reveal-time guardian snapshot never changes | action property |
+| `NoLargeVoidWithoutDelay` | #344: on a market at/above the veto threshold, a guardian void only takes effect by executing an act scheduled ≥ `Delay` ago and not vetoed | action property |
+| `NoLargeCancelWithoutDelay` | #344: the same for `cancel_proposal` | action property |
+| `PendingActFreezesFinalize` | #344: no signer finalization while a guardian act is pending | action property |
 
 Liveness assumptions (`LiveSpec`): time passes, the market gets configured,
 honest signers (who only ever vote Yes) attest when they can, a ready proposal
@@ -86,7 +98,8 @@ is finalized, and the guardian, expiry and bypass are off.
 
 | Config | Expected | Result | Distinct states | Time |
 |---|---|---|---|---|
-| `resolver.cfg` (N=3, all modes, guardian, expiry) | all hold | **No error** | 40,200 | ~1 s |
+| `resolver.cfg` (N=3, all modes, two guardians, expiry, no veto) | all hold | **No error** | 160,768 | ~4 s |
+| `resolver_veto.cfg` (as `resolver.cfg` with a veto config, `Delay = 2`) | all hold, incl. `NoLargeVoidWithoutDelay` | **No error** | 474,032 | ~9 s |
 | `resolver_both_outcomes.cfg` (N=4, T=2) | `ProposalTimestampStable` holds | **No error** | 100,518 | ~4 s |
 | `resolver_live.cfg` (N=3, honest = 2) | `Liveness` holds | **No error** | 360 | < 1 s |
 | `resolver_cancel.cfg` (N=T=2) | `NoStrandedQuorum` fails | **violated** (exit 12) | 143 | ~1 s |
@@ -100,7 +113,20 @@ at the first violation while several workers are exploring); the verdicts do not
 The checks have teeth: dropping the window guard from `Finalize`, letting
 `Cancel` keep the proposal, dropping the `Open` guard from market-core, or
 allowing attestation before close each make one of the properties fail
-(mutation-tested while writing the model).
+(mutation-tested while writing the model). For #344, dropping `~Delayed` from
+`GuardianVoid` or `Cancel`, dropping the pending-act guard from `Finalize`, or
+dropping the `Delay` guard from `ExecuteAct` each make `resolver_veto.cfg`
+fail (exit 13 on `NoLargeVoidWithoutDelay`, `NoLargeCancelWithoutDelay`,
+`PendingActFreezesFinalize` and `NoLargeVoidWithoutDelay` respectively).
+
+**Guardian abstractions (#344).** The global guardian, a committee guardian's
+`signers` threshold and the veto committee's vote counting are each folded
+into one actor or one action: `who` stands for whichever signatures satisfy
+`require_guardian`, and `VetoAct` is the vote that reaches the threshold.
+`settle_dispute` is not modelled, like the rest of `SignersDisputable`; it
+shares `ScheduleAct`/`ExecuteAct`'s path in the contract. A resolver upgraded
+from before #344 (no `Guardian` entry, so the admin acts as guardian until
+`accept_guardian`) is not modelled: `guardian` always starts in `Guardians`.
 
 ## Findings
 

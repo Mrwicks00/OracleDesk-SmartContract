@@ -37,6 +37,7 @@ fi
 CONFIGS=(
   "resolver    resolver                  0  safety invariants + properties hold (signers, price, guardian, expiry)"
   "resolver    resolver_both_outcomes    0  signers backing both outcomes cannot reset a pending proposal"
+  "resolver    resolver_veto             0  #344: large-market guardian acts are delayed, vetoable and re-checked"
   "resolver    resolver_live             0  honest signers => eventually Resolved (fair scheduler, no guardian)"
   "resolver    resolver_cancel          12  cancel_proposal can strand a quorum (NoStrandedQuorum)"
   "resolver    resolver_invalid         13  an Invalid quorum displaces a pending Yes/No proposal (intended)"
