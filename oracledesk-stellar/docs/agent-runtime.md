@@ -173,6 +173,15 @@ restarts. Use exec-form `CMD`, so the signal reaches node rather than a shell.
 | `VOL_HISTORY_SLOTS` | 96 | feed records read for volatility |
 | `VOL_HYBRID_FEED_FAILURE_BPS` | 200 | hybrid markets: probability the price leg fails and signers decide |
 | `VOL_CALIBRATION_REPORT` / `VOL_CALIBRATION_REPORT_HASH` | | report from `bin/calibrate-volatility.ts` and its sha256 |
+| `EXIT_ENABLED` | `0` | trader exit policy for held positions (#342, `core/exit.ts`); off by default, see experiment D in `docs/simulation.md` |
+| `EXIT_TAKE_PROFIT_BPS` / `EXIT_STOP_LOSS_BPS` | 3000 / 2500 | exit everything once the whole-position exit value is this far above / below cost (bps of cost; 0 disables) |
+| `EXIT_HYSTERESIS_BPS` | 500 | stop-loss also needs the held side's fair value this far below the average entry price |
+| `EXIT_REVERSAL_BPS` | 300 | edge reversal: sell (sized by `sizeSell`) when held fair + uncertainty < price − this |
+| `EXIT_PRECLOSE_SECS` / `EXIT_PRECLOSE_KEEP_BPS` | 3600 / 5000 | within this long of close, reduce the position to this share of what was held when the window opened |
+| `EXIT_COOLDOWN_SECS` | 1800 | no further exit (pre-close excepted) and no re-entry in a market this long after an exit; also the backoff after a treasury price-policy rejection |
+| `EXIT_IMPACT_MARGIN_BPS` | 50 | exits stay this far inside the treasury's `max_impact_bps` |
+| `EXIT_LIMIT_TOLERANCE_BPS` | 0 | `limit_price_bps` = held fair − uncertainty − this |
+| `EXIT_MIN_STROOPS` | 10000000 | a clamped exit returning less than this waits for the next tick |
 
 ## Fair value for price markets
 

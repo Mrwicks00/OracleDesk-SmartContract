@@ -42,7 +42,11 @@ wrong answers, so the engine reimplements no AMM math:
      clears on the first call after the next hour starts.
 
   A cap failure reverts the market mutation too, matching Soroban
-  atomicity. `agent_sell` is uncapped. Not yet mirrored: the price
+  atomicity. `agent_sell` is uncapped, and the `PricePolicy` checks of
+  `do_agent_sell` (`min_sell_price_bps`, `max_impact_bps`, the
+  `max_slippage_bps` cap on `max_shares_in`) are not mirrored: the trader's
+  exit sizer clamps itself to them (see experiment D), as it must on-chain
+  until the sell-side breaker lands. Not yet mirrored: the price
   band/slippage-floor/impact checks of `do_agent_buy`, `max_net_exposure`,
   liquidity reserves, and the creation policy beyond `max_seed`. Each of
   these only *adds* reverts, so the cap-binding rates below are lower
@@ -99,7 +103,7 @@ violation throws `InvariantError` and aborts the run.
   | `NoiseTrader` | Random buys and sells. Oversized sells revert with `InsufficientShares` rather than being clamped. |
   | `InformedTrader` | Has a private noisy signal of `p_t`. |
   | `Sandwicher` | Front-runs pending buys and dumps right after. |
-  | `OracleDeskTrader` | Runs `decideTrade` (or any function of the same shape) through its own treasury, with fixed or edge-proportional sizing and a quote-based `min_shares_out`, or none. |
+  | `OracleDeskTrader` | Runs `decideTrade` (or any function of the same shape) through its own treasury, with fixed or edge-proportional sizing and a quote-based `min_shares_out`, or none. With an `exit` block it also runs the trader's exit policy (`core/exit.ts` `evaluateExit` and `sizeExit`) on every held side before any entry, sells through `SimTreasury.agentSell`, and keeps an average-cost basis from its own observed fills. |
   | `OracleDeskMaker` | Runs `decideMarketProposal` and seeds markets through its treasury. |
 
   Clones are `count: k` copies of a trader with separate treasuries and a
@@ -120,9 +124,19 @@ violation throws `InvariantError` and aborts the run.
     |price − p_t|, OracleDesk *overshoot* (`side × (post-trade price − own
     fair value)`; positive means the fill pushed the price past what the
     agent itself believed), cap binding rate (cap reverts / treasury calls)
-    and peak daily-cap use.
+    and peak daily-cap use. Per treasury, the maximum drawdown: the largest
+    peak-to-trough fall of its equity (collateral plus open positions marked
+    at the pool's mid price), sampled after every step, starting from the
+    funded amount.
   - **Across runs:** mean, p5, p95, and a seeded 1,000-resample bootstrap 95%
-    CI of the mean.
+    CI of the mean. Per treasury also the sample standard deviation of the
+    per-run PnL, a Sharpe-like ratio (mean / stdev of per-run PnL; no
+    risk-free rate, not annualised) and the mean and worst maximum drawdown.
+  - **Paired sweeps** (`"paired": true`): every sweep value replays the same
+    run seeds, so the points differ only by the swept parameter, and the
+    report adds the per-run difference against the first value (PnL and
+    maximum drawdown, with bootstrap CIs). Agents' order flow can still
+    diverge once the swept agent trades differently.
 
   One run is never evidence. Read the CIs, and sweep parameters
   (`"sweep": {"param": "k", "values": [...]}` substitutes `"$k"` in the
@@ -224,6 +238,60 @@ right after. Only the OracleDesk trader's orders are that large.
 The quote-based `min_shares_out` that `bin/trader.ts` already uses is
 necessary but not sufficient. Use a private submission path, or bounds
 derived from an independent price, before trading against adversarial flow.
+
+### D. Exit policy (#342): hold to resolution vs exits
+
+`exit-policy.json`, 200 runs per point, ordering policy `sandwich`, paired
+seeds. Same market setup as above, with 10 noise traders, 2 informed traders
+(200 bps-noise signal, 400 bps minimum edge, 30 USDC trades), a sandwicher
+(front-runs buys of at least 30 USDC with 100 USDC, aggression 0.7) and one
+OracleDesk trader with edge-proportional sizing (50 USDC at 1,500 bps of
+edge) and a 50 bps slippage bound. The two points differ only in the
+trader's `exit` block. The exit point uses the `EXIT_*` defaults of
+`core/config.ts`: take-profit 30% and stop-loss 25% of cost, 500 bps
+stop-loss hysteresis, 300 bps edge reversal, de-risk to 50% in the last
+hour (6 steps), 30-minute (3-step) cool-down, the default treasury
+`PricePolicy` (`min_sell_price_bps` 500, `max_impact_bps` 500,
+`max_slippage_bps` 200) with a 50 bps impact margin, and a 1 USDC minimum
+exit. Uncertainty is 300 bps plus the 5% void rate.
+
+```bash
+cd oracledesk-stellar/agents
+npx tsx sim/cli.ts --config sim/configs/exit-policy.json --seed 1 --runs 200
+```
+
+| trader | mean PnL [95% CI] | PnL stdev | Sharpe-like | mean max drawdown [95% CI] | worst drawdown |
+|---|---|---|---|---|---|
+| hold to resolution | 92.32 [47.22, 133.31] | 316.27 | 0.292 | 147.26 [126.04, 169.12] | 983.77 |
+| exit policy | 9.59 [−23.85, 41.93] | 250.18 | 0.038 | 221.48 [204.01, 240.59] | 905.91 |
+| paired difference (exit − hold) | −82.73 [−110.73, −56.63] | | | +74.23 [+57.05, +90.98] | |
+
+**The exit policy does not meet the acceptance bar, so `EXIT_ENABLED`
+stays `0` by default.** With these defaults it is worse on both counts that
+matter:
+
+- **Mean PnL falls** by about 83 USDC per run, and the paired 95% CI
+  excludes zero, so this is not noise. The Sharpe-like ratio drops from
+  0.29 to 0.04.
+- **Maximum drawdown rises** by about 74 USDC per run (paired CI excludes
+  zero), even though the PnL spread (stdev) narrows and the worst run is
+  slightly better.
+
+The likely mechanism, consistent with these numbers: in this population the
+trader's edge comes from a better-than-market signal, and holding to
+resolution collects it. Each exit gives up the remaining edge, pays the 1%
+fee and its own price impact, and is marked at below mid the moment it
+executes. Positions here are also large against the pools (up to 500 USDC
+of cost in a 1,000 USDC pool), so the whole-position exit value that drives
+take-profit and stop-loss sits well below mid, which makes the stop-loss
+easier to trigger than a mid-price mark would. After the cool-down the trader can re-enter the same market and pay the
+round trip again. Exit sales also revert with `SlippageExceeded` (607 over
+200 runs) when other orders move the pool in the same step.
+
+Before enabling exits on a deployment, rerun this experiment with that
+deployment's thresholds and position-to-pool ratio, and enable them only if
+the paired PnL difference is not significantly negative and the paired
+drawdown difference is negative.
 
 ## Extending
 
